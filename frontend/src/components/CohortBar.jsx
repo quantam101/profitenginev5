@@ -7,9 +7,16 @@ export default function CohortBar() {
   const [closed, setClosed] = useState(false);
   useEffect(() => {
     if (closed) return;
-    getCohort().then(setC).catch(() => {});
-    const t = setInterval(() => getCohort().then(setC).catch(() => {}), 30000);
-    return () => clearInterval(t);
+    const load = () => {
+      if (document.visibilityState === "visible") getCohort().then(setC).catch(() => {});
+    };
+    load();
+    document.addEventListener("visibilitychange", load);
+    window.addEventListener("online", load);
+    return () => {
+      document.removeEventListener("visibilitychange", load);
+      window.removeEventListener("online", load);
+    };
   }, [closed]);
   if (closed || !c) return null;
   return (

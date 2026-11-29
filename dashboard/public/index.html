@@ -266,7 +266,9 @@ async function trigger(url) {
 }
 
 load();
-setInterval(load, 30_000);
+// Refresh when the tab is shown again or the network returns; no timers.
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') load(); });
+window.addEventListener('online', load);
 </script>
 </body>
 </html>

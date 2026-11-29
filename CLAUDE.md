@@ -35,6 +35,16 @@ No partial "looks good" status is acceptable.
 
 ---
 
+## Change Discipline (CI-enforced)
+
+Enforced by `npm run guard:change-discipline` in CI.
+
+- **No polling in client code.** Never fetch on `setInterval` or a library polling option. Load once, then refresh on events: a server push/subscription where the backend offers one, otherwise tab visibility, focus, network reconnect, or a user action (`app/lib/useEventRefresh.ts`). A timer that makes no request needs a `timer-ok: <reason>` comment.
+- **Replace, never layer.** When changing a feature, edit or replace the existing code and delete what it supersedes in the same change. No `_v2`/`.old`/`-copy` files, no code path kept "for backward compatibility" with a caller that no longer exists, no unused component left behind. Confirm the new path works, then remove the old one.
+- This is about code versions, not service resilience: provider failover chains (LLM cascade, TTS chain, edge failover) stay.
+
+---
+
 ## Architecture
 
 - **Frontend/API**: Next.js 14 on Vercel → production URL `app.alreadyherellc.com` (Vercel project `profitenginev5`; note: non-browser user agents get a 403 from the bot filter — use a browser UA when smoke-testing)

@@ -54,6 +54,8 @@ jobs:
         run: npm run test:growth-experiments
       - name: Frontend lint
         run: npx --no-install eslint app/ lib/ --max-warnings=0
+      - name: Change discipline guard (no polling, no versioned copies)
+        run: npm run guard:change-discipline
       - name: Typecheck
         run: npm run typecheck
       - name: Validate YAML
