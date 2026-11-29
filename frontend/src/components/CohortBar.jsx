@@ -13,7 +13,9 @@ export default function CohortBar() {
     load();
     document.addEventListener("visibilitychange", load);
     window.addEventListener("online", load);
+    window.addEventListener("cohort:changed", load);
     return () => {
+      window.removeEventListener("cohort:changed", load);
       document.removeEventListener("visibilitychange", load);
       window.removeEventListener("online", load);
     };
