@@ -13,9 +13,8 @@ export default function AnalyticsPage() {
   async function fetchData() {
     try {
       const res = await fetch('/api/analytics/dashboard');
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       setData(await res.json());
-      setOnline(true);
+      setOnline(res.ok);
       setLoading(false);
     } catch (error) {
       console.error('Failed to fetch:', error);
