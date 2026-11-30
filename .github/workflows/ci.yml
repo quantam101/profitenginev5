@@ -201,7 +201,9 @@ jobs:
           for i in {1..30}; do curl -fs http://127.0.0.1:8001/api/health && break; sleep 1; done
       - name: Install k6
         run: |
-          curl -fsSL --retry 3 --retry-delay 10 https://github.com/grafana/k6/releases/download/v0.51.0/k6-v0.51.0-linux-amd64.tar.gz | tar xz --strip-components=1
+          curl -fsSL --retry 3 --retry-delay 10 -o k6.tar.gz https://github.com/grafana/k6/releases/download/v0.51.0/k6-v0.51.0-linux-amd64.tar.gz
+          echo "35eb42232c138c317860d3c315145e52f10dc83d45b2563531c1f930f97e3e1b  k6.tar.gz" | sha256sum -c -
+          tar xzf k6.tar.gz --strip-components=1
           sudo mv k6 /usr/local/bin/
           k6 version
       - name: Run k6 smoke
