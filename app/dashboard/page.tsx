@@ -67,7 +67,7 @@ export default function Dashboard(){
           </div>
           <div style={{display:'flex',alignItems:'center',gap:12}}>
             <span style={{fontSize:10,fontFamily:'monospace',color:connected?'#00ff88':'#ff6600'}}>{connected?'● LIVE':'◌ DEMO'}</span>
-            <span style={{color:'#2a2a3a',fontSize:10,fontFamily:'monospace'}}>{ts.toLocaleTimeString()}</span>
+            <span suppressHydrationWarning style={{color:'#2a2a3a',fontSize:10,fontFamily:'monospace'}}>{ts.toLocaleTimeString()}</span>
           </div>
         </header>
         <main style={{flex:1,overflowY:'auto' as const,padding:20}}><Section/></main>
