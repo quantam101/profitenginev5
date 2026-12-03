@@ -41,6 +41,7 @@
     "validate:revenue-os": "node scripts/validate-revenue-os-seed.mjs",
     "revenue-os:seed": "node scripts/revenue-os-seed.mjs",
     "revenue-os:deploy": "node scripts/revenue-os-deploy.mjs",
+    "guard:change-discipline": "node scripts/change-discipline-guard.mjs && node --test tests/change-discipline-guard.test.mjs",
     "security:scan": "python scripts/security_check.py",
     "security:audit": "npm audit --audit-level=critical --omit=dev",
     "agents:parallel": "node scripts/run-parallel-agents.mjs",
