@@ -19,6 +19,10 @@ on:
       - 'runtime/eaos/social_engine.py'
 
 # Least privilege: read-only by default; jobs that write escalate per-job.
+env:
+  REVENUE_PUBLIC_RUN: "1"
+  REVENUE_TRACK_STRIPE: ${{ vars.REVENUE_TRACK_STRIPE || '1' }}
+
 permissions:
   contents: read
 
@@ -171,7 +175,10 @@ jobs:
 
           revenue_block = ''
           stripe_key = os.environ.get('STRIPE_SECRET_KEY', '')
-          if stripe_key and stripe_key.startswith('sk_'):
+          stripe_enabled = os.getenv("REVENUE_TRACK_STRIPE", "1").strip().lower() not in {"0", "false", "no", "off"}
+          if not stripe_enabled:
+              revenue_block = '\n**Stripe gross charges:** Disabled'
+          elif stripe_key and stripe_key.startswith('sk_'):
               try:
                   import urllib.request
                   now = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
@@ -182,9 +189,9 @@ jobs:
                   )
                   resp = json.loads(urllib.request.urlopen(req, timeout=10).read())
                   total = sum(c['amount'] for c in resp.get('data', []) if c.get('paid')) / 100
-                  revenue_block = f'\n**Revenue (last 30d):** ${total:,.2f}'
-              except Exception as e:
-                  revenue_block = f'\n**Revenue:** could not fetch ({e})'
+                  revenue_block = f'\n**Stripe gross charges (last 30d, first page):** ${total:,.2f}'
+              except Exception:
+                  revenue_block = f'\n**Stripe gross charges:** Unavailable'
 
           date_str = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
           status_icon = '✅' if all_healthy else '🚨'
@@ -333,12 +340,15 @@ jobs:
         run: python3 scripts/gumroad_buyers_to_beehiiv.py --days 7 || echo "::warning::beehiiv sync failed — continuing"
 
       - name: Post revenue snapshot to GitHub ($25K tracker)
-        if: always()
         env:
           STRIPE_SECRET_KEY: ${{ secrets.STRIPE_SECRET_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPO: ${{ github.repository }}
-        run: python scripts/revenue_report.py || echo "::warning::revenue snapshot failed — continuing"
+        run: |
+          case "${REVENUE_TRACK_STRIPE,,}" in
+            0|false|no|off) echo "Stripe reporting disabled"; exit 0 ;;
+          esac
+          python scripts/revenue_report.py || echo "::warning::revenue snapshot failed — continuing"
 
       - name: Upload tracking report
         if: always()
@@ -349,94 +359,61 @@ jobs:
           retention-days: 90
           if-no-files-found: ignore
 
-      # Stale-report guard: only republish/email when today's tracker
-      # produced a fresh file — otherwise recipients get yesterday's numbers.
+      # Use the exact report from this run, never an older committed report.
       - name: Generate markdown report
-        if: steps.tracker.outcome == 'success'
-        run: |
-          python3 << 'EOF'
-          import json
-          import glob
-          from datetime import datetime, timezone
-
-          reports = glob.glob("daily_revenue_*.json")
-          if not reports:
-              print("No reports found")
-              exit(0)
-
-          latest = sorted(reports)[-1]
-          with open(latest, 'r') as f:
-              data = json.load(f)
-
-          md = (
-              f"# Daily Revenue Report\n\n"
-              f"**Date:** {data.get('date')}\n"
-              f"**Generated:** {datetime.now(timezone.utc).isoformat()}\n\n"
-              f"## Summary\n"
-              f"- **Total Revenue (24h):** ${data.get('consolidated', {}).get('total_revenue_24h', 0):.2f}\n"
-              f"- **Active Streams:** {data.get('consolidated', {}).get('active_revenue_streams', 0)}/{data.get('consolidated', {}).get('tracked_streams', 0)}\n\n"
-              f"## Revenue Breakdown\n"
-              f"| Stream | Revenue |\n"
-              f"|--------|---------|\n"
-          )
-          for stream, amount in data.get('consolidated', {}).get('revenue_breakdown', {}).items():
-              md += f"| {stream.capitalize()} | ${amount:.2f} |\n"
-          if data.get('errors'):
-              md += f"\n## Errors ({len(data['errors'])})\n"
-              for error in data['errors']:
-                  md += f"- {error}\n"
-          with open('DAILY_REVENUE_REPORT.md', 'w') as f:
-              f.write(md)
-          print("✓ Markdown report generated")
-          EOF
+        env:
+          REPORT_PATH: ${{ steps.tracker.outputs.report_path }}
+        run: python3 scripts/render_daily_revenue.py "$REPORT_PATH"
 
       - name: Send daily summary email
-        if: steps.tracker.outcome == 'success'
         env:
           SENDGRID_API_KEY: ${{ secrets.SENDGRID_API_KEY }}
           RECIPIENT_EMAIL: ${{ secrets.DAILY_TRACKING_EMAIL }}
         run: |
           python3 << 'EOF'
-          import requests, json, glob, os
+          import os
+          from pathlib import Path
+          import requests
+          from scripts.render_daily_revenue import email_html
 
           if not all([os.getenv("SENDGRID_API_KEY"), os.getenv("RECIPIENT_EMAIL")]):
-              print("⚠ Email configuration incomplete — skipping")
+              print("Email configuration incomplete; skipping")
               exit(0)
-
-          reports = glob.glob("daily_revenue_*.json")
-          if not reports:
-              print("No report to email")
-              exit(0)
-
-          with open(sorted(reports)[-1], 'r') as f:
-              data = json.load(f)
-          consolidated = data.get('consolidated', {})
-
-          email_body = (
-              f"<h2>Daily Revenue Summary - {data.get('date')}</h2>"
-              f"<p><strong>Total Revenue (24h):</strong> ${consolidated.get('total_revenue_24h', 0):.2f}</p>"
-              '<table border="1" cellpadding="5">'
-              '<tr><th>Stream</th><th>Revenue</th></tr>'
-          )
-          for stream, amount in consolidated.get('revenue_breakdown', {}).items():
-              email_body += f"<tr><td>{stream.capitalize()}</td><td>${amount:.2f}</td></tr>"
-          email_body += "</table>"
-
+          report = Path("DAILY_REVENUE_REPORT.md").read_text(encoding="utf-8")
           resp = requests.post(
               "https://api.sendgrid.com/v3/mail/send",
-              headers={
-                  "Authorization": f"Bearer {os.getenv('SENDGRID_API_KEY')}",
-                  "Content-Type": "application/json",
-              },
+              headers={"Authorization": f"Bearer {os.getenv('SENDGRID_API_KEY')}"},
               json={
                   "personalizations": [{"to": [{"email": os.getenv("RECIPIENT_EMAIL")}]}],
                   "from": {"email": "reports@alreadyherellc.com"},
-                  "subject": f"Daily Revenue Report - {data.get('date')}",
-                  "content": [{"type": "text/html", "value": email_body}],
+                  "subject": "Daily Revenue Report",
+                  "content": [{"type": "text/html", "value": email_html(report)}],
               },
               timeout=15,
           )
-          print(f"SendGrid: HTTP {resp.status_code}")
+          if not resp.ok:
+              print(f"::warning::SendGrid returned HTTP {resp.status_code}")
+          EOF
+
+      - name: Send Slack revenue notification
+        env:
+          SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK_REVENUE_ALERTS }}
+        run: |
+          python3 << 'EOF'
+          import os
+          from pathlib import Path
+          import requests
+
+          webhook = os.getenv("SLACK_WEBHOOK")
+          if not webhook:
+              print("Slack webhook not configured; skipping")
+              exit(0)
+          report = Path("DAILY_REVENUE_REPORT.md").read_text(encoding="utf-8")
+          resp = requests.post(webhook, json={"text": "Daily Revenue Report",
+              "blocks": [{"type": "section", "text": {"type": "plain_text", "text": report}}]},
+              timeout=10)
+          if not resp.ok:
+              print(f"::warning::Slack returned HTTP {resp.status_code}")
           EOF
 
       - name: Commit report to repository
@@ -447,56 +424,3 @@ jobs:
           file_pattern: "DAILY_REVENUE_REPORT.md daily_revenue_*.json data/strategy/signals.json"
           skip_fetch: false
           skip_checkout: false
-
-  slack-notification:
-    name: Send Slack revenue notification
-    runs-on: ubuntu-latest
-    needs: revenue
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Send Slack notification
-        env:
-          SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK_REVENUE_ALERTS }}
-        run: |
-          python3 << 'EOF'
-          import requests, json, glob, os
-
-          slack_webhook = os.getenv("SLACK_WEBHOOK")
-          if not slack_webhook:
-              print("⚠ SLACK_WEBHOOK not configured")
-              exit(0)
-
-          reports = glob.glob("daily_revenue_*.json")
-          if not reports:
-              print("No report produced — skipping Slack notification")
-              exit(0)
-
-          with open(sorted(reports)[-1], 'r') as f:
-              data = json.load(f)
-
-          consolidated = data.get('consolidated', {})
-          total_revenue = consolidated.get('total_revenue_24h', 0)
-          color = "good" if total_revenue > 100 else "warning" if total_revenue > 0 else "danger"
-
-          slack_payload = {
-              "attachments": [{
-                  "color": color,
-                  "title": f"Daily Revenue Report - {data.get('date')}",
-                  "fields": [
-                      {"title": "Total Revenue (24h)", "value": f"${total_revenue:.2f}", "short": True},
-                      {"title": "Active Streams", "value": f"{consolidated.get('active_revenue_streams', 0)}/{consolidated.get('tracked_streams', 0)}", "short": True},
-                  ]
-              }]
-          }
-          breakdown_text = "\n".join([
-              f"• {stream.capitalize()}: ${amount:.2f}"
-              for stream, amount in consolidated.get('revenue_breakdown', {}).items()
-          ])
-          if breakdown_text:
-              slack_payload["attachments"][0]["fields"].append(
-                  {"title": "Breakdown", "value": breakdown_text, "short": False}
-              )
-          resp = requests.post(slack_webhook, json=slack_payload, timeout=10)
-          print(f"Slack: HTTP {resp.status_code}")
-          EOF

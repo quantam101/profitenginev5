@@ -50,6 +50,8 @@ jobs:
         run: npm run test:agent-evals
       - name: Content eval regression gate
         run: npm run eval:content
+      - name: Field revenue and learning-signal regression tests
+        run: python -m pytest tests/test_field_income_ledger.py tests/test_learning_signals.py -q
       - name: Growth experiment tests
         run: npm run test:growth-experiments
       - name: Frontend lint
@@ -200,7 +202,9 @@ jobs:
       # Grafana's official setup action. The apt route (keyserver + dl.k6.io)
       # fails on current runners with exit 100 and blocked every PR's Stage 4.
       - name: Install k6
-        uses: grafana/setup-k6-action@v1
+        uses: grafana/setup-k6-action@c47136d33d365efbeb9ae7266908b5dcf98cdece # v1.3.0
+        with:
+          k6-version: '1.7.1'
       - name: Run k6 smoke
         env:
           BASE_URL: "http://127.0.0.1:8001"

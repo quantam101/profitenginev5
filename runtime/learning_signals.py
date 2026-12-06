@@ -83,6 +83,14 @@ def _top_revenue_sources(base: Path) -> list[dict[str, Any]]:
     for name, m in metrics.items():
         if not isinstance(m, dict):
             continue
+        if name == "field":
+            # Archived reports used booked work as revenue. Only use dated cash.
+            total = m.get("cash_collected_today", 0)
+            if total:
+                sources.append({"source": name, "total_usd": total, "last_24h_usd": total})
+            continue
+        if report.get("consolidated", {}).get("source_status", {}).get(name) == "partial":
+            continue
         total = next((m[f] for f in _REVENUE_FIELDS if m.get(f)), 0)
         last_24h = (m.get("last_24h") or {}).get("revenue", 0) or 0
         if total or last_24h:
