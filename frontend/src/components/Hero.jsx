@@ -13,6 +13,7 @@ export default function Hero() {
 
   useEffect(() => {
     let i = 0;
+    // timer-ok: one-shot typing animation, clears itself, no network
     const interval = setInterval(() => {
       i++;
       setTyped(TYPED.slice(0, i));

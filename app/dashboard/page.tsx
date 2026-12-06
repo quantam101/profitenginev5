@@ -1,5 +1,6 @@
 ﻿﻿'use client';
 import { useState, useEffect, useCallback, useRef } from 'react';
+import { useEventRefresh } from '@/app/lib/useEventRefresh';
 interface Stream{name:string;status:string;health:number;revenue30d:number;today:number;trend:string}
 interface Agent{id:string;label:string;status:string}
 interface Activity{type:string;message:string;ago:string}
@@ -7,7 +8,7 @@ interface Data{todayProfit:number;ratePerHour:number;activeStreams:number;totalS
 const DEFAULT:Data={todayProfit:0,ratePerHour:0,activeStreams:0,totalStreams:0,revenue30d:0,revenueMoM:0,content24h:0,aiOpsPerCycle:0,uptime:'-',healthScore:0,tokensToday:0,dlqItems:0,engineRunning:false,pipeline:{trends:0,generate:0,seo:0,affiliate:0,publish:0,lcc:0},streams:[],agents:[],activity:[]};
 const NAV=[{id:'overview',label:'Operations',icon:'⚡',group:'Core'},{id:'revenue',label:'Revenue',icon:'💰',group:'Core'},{id:'streams',label:'Streams',icon:'📡',group:'Core'},{id:'agents',label:'Agent Fleet',icon:'🤖',group:'Engine'},{id:'pipeline',label:'Pipeline',icon:'🔄',group:'Engine'},{id:'activity',label:'Live Activity',icon:'📊',group:'Engine'},{id:'advisor',label:'AI Advisor',icon:'🧠',group:'Tools'},{id:'system',label:'System',icon:'🖥️',group:'Tools'}] as const;
 type SID=typeof NAV[number]['id'];
-function useData(){const[data,setData]=useState<Data>(DEFAULT);const[connected,setConnected]=useState(false);const[ts,setTs]=useState(new Date());const go=useCallback(async()=>{try{const r=await fetch('/api/data',{cache:'no-store'});if(!r.ok)throw 0;const j=await r.json();if(j&&!j.error){setData(prev=>({...prev,...Object.fromEntries(Object.entries(j).filter(([,v])=>v!=null))}));setConnected(true);}}catch{setConnected(false);}setTs(new Date());},[]);useEffect(()=>{go();const t=setInterval(go,15000);return()=>clearInterval(t);},[go]);return{data,connected,ts};}
+function useData(){const[data,setData]=useState<Data>(DEFAULT);const[connected,setConnected]=useState(false);const[ts,setTs]=useState(new Date());const go=useCallback(async()=>{try{const r=await fetch('/api/data',{cache:'no-store'});if(!r.ok)throw 0;const j=await r.json();if(j&&!j.error){setData(prev=>({...prev,...Object.fromEntries(Object.entries(j).filter(([,v])=>v!=null))}));setConnected(true);}}catch{setConnected(false);}setTs(new Date());},[]);useEventRefresh(go);return{data,connected,ts};}
 function Card({label,value,sub,color='#00ff88'}:{label:string;value:string;sub?:string;color?:string}){return(<div style={{background:'#111',border:'1px solid #1e1e1e',borderRadius:8,padding:'14px 16px',position:'relative',overflow:'hidden'}}><div style={{position:'absolute',top:0,left:0,width:3,height:'100%',background:color}}/><p style={{color:'#555',fontSize:10,letterSpacing:'0.1em',textTransform:'uppercase' as const,margin:'0 0 6px',fontWeight:600}}>{label}</p><p style={{color:'#f0f0f0',fontSize:22,fontWeight:700,margin:0,fontFamily:'monospace'}}>{value}</p>{sub&&<p style={{color:color,fontSize:11,margin:'3px 0 0',opacity:0.85}}>{sub}</p>}</div>);}
 function HBar({value}:{value:number}){const c=value>=90?'#00ff88':value>=75?'#ffcc00':'#ff4444';return(<div style={{display:'flex',alignItems:'center',gap:8}}><div style={{flex:1,height:5,background:'#1e1e1e',borderRadius:3,overflow:'hidden'}}><div style={{width:value+'%',height:'100%',background:c}}/></div><span style={{color:c,fontSize:10,width:32,textAlign:'right' as const,fontFamily:'monospace'}}>{value}%</span></div>);}
 function PBar({label,value}:{label:string;value:number}){const c=value>=95?'#00ff88':value>=80?'#ffcc00':'#ff4444';return(<div style={{display:'flex',alignItems:'center',gap:10,marginBottom:10}}><span style={{color:'#666',fontSize:11,width:76,flexShrink:0}}>{label}</span><div style={{flex:1,height:5,background:'#1a1a1a',borderRadius:3,overflow:'hidden'}}><div style={{width:value+'%',height:'100%',background:c}}/></div><span style={{color:c,fontSize:10,width:32,textAlign:'right' as const,fontFamily:'monospace'}}>{value}%</span></div>);}
@@ -66,7 +67,7 @@ export default function Dashboard(){
           </div>
           <div style={{display:'flex',alignItems:'center',gap:12}}>
             <span style={{fontSize:10,fontFamily:'monospace',color:connected?'#00ff88':'#ff6600'}}>{connected?'● LIVE':'◌ DEMO'}</span>
-            <span style={{color:'#2a2a3a',fontSize:10,fontFamily:'monospace'}}>{ts.toLocaleTimeString()}</span>
+            <span suppressHydrationWarning style={{color:'#2a2a3a',fontSize:10,fontFamily:'monospace'}}>{ts.toLocaleTimeString()}</span>
           </div>
         </header>
         <main style={{flex:1,overflowY:'auto' as const,padding:20}}><Section/></main>

@@ -18,10 +18,17 @@ export default function SocialProofRail() {
   const [d, setD] = useState(null);
   useEffect(() => {
     let mounted = true;
-    const load = () => getSocialProof().then((r) => mounted && setD(r)).catch(() => {});
+    const load = () => {
+      if (document.visibilityState === "visible") getSocialProof().then((r) => mounted && setD(r)).catch(() => {});
+    };
     load();
-    const t = setInterval(load, 12000);
-    return () => { mounted = false; clearInterval(t); };
+    document.addEventListener("visibilitychange", load);
+    window.addEventListener("online", load);
+    return () => {
+      mounted = false;
+      document.removeEventListener("visibilitychange", load);
+      window.removeEventListener("online", load);
+    };
   }, []);
   return (
     <div

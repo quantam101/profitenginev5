@@ -22,6 +22,7 @@ export default function Waitlist() {
         use_case: useCase || null,
       });
       setPosition(data.position);
+      window.dispatchEvent(new Event("cohort:changed"));
       toast.success(`You're #${data.position} on the v5 launchlist.`);
     } catch (e) {
       toast.error(e?.response?.data?.detail || "Failed to join — check your email.");

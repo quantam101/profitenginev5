@@ -1,25 +1,24 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
+import { useEventRefresh } from '@/app/lib/useEventRefresh';
 
 export default function AnalyticsPage() {
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+  const [online, setOnline] = useState(false);
 
-  useEffect(() => {
-    fetchData();
-    const interval = setInterval(fetchData, 30000);
-    return () => clearInterval(interval);
-  }, []);
+  useEventRefresh(fetchData);
 
   async function fetchData() {
     try {
       const res = await fetch('/api/analytics/dashboard');
-      const json = await res.json();
-      setData(json);
+      setData(await res.json());
+      setOnline(res.ok);
       setLoading(false);
     } catch (error) {
       console.error('Failed to fetch:', error);
+      setOnline(false);
       setLoading(false);
     }
   }
@@ -93,7 +92,7 @@ export default function AnalyticsPage() {
           </div>
           <div className="bg-slate-800/50 rounded-xl p-6 border border-slate-700">
             <p className="text-gray-400 text-sm mb-2">Status</p>
-            <p className="text-3xl font-bold text-green-400">ACTIVE</p>
+            <p className={`text-3xl font-bold ${online ? 'text-green-400' : 'text-red-400'}`}>{online ? 'ACTIVE' : 'UNAVAILABLE'}</p>
             <p className="text-xs text-gray-400 mt-2">24/7 Automated</p>
           </div>
         </div>
@@ -101,7 +100,7 @@ export default function AnalyticsPage() {
 
       {/* Footer */}
       <div className="mt-20 py-8 border-t border-slate-800 text-center text-sm text-gray-500">
-        <p>Enterprise Analytics Dashboard • Live Updates Every 30 Seconds</p>
+        <p>Enterprise Analytics Dashboard • Refreshes when you return to this tab</p>
       </div>
     </div>
   );
