@@ -400,7 +400,10 @@ jobs:
           else:
               provider = "Resend"
               url = "https://api.resend.com/emails"
-              headers = {"Authorization": f"Bearer {resend}"}
+              headers = {
+                  "Authorization": f"Bearer {resend}",
+                  "User-Agent": "already-here-llc-mailer/1.0",
+              }
               if run_id := os.getenv("GITHUB_RUN_ID"):
                   headers["Idempotency-Key"] = f"profitengine-daily-report/{run_id}"
               payload = {"from": sender, "to": [recipient], "subject": subject, "html": html}
