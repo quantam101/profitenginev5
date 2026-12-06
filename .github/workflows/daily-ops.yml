@@ -368,6 +368,7 @@ jobs:
       - name: Send daily summary email
         env:
           SENDGRID_API_KEY: ${{ secrets.SENDGRID_API_KEY }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
           RECIPIENT_EMAIL: ${{ secrets.DAILY_TRACKING_EMAIL }}
         run: |
           python3 << 'EOF'
@@ -376,23 +377,45 @@ jobs:
           import requests
           from scripts.render_daily_revenue import email_html
 
-          if not all([os.getenv("SENDGRID_API_KEY"), os.getenv("RECIPIENT_EMAIL")]):
+          recipient = os.environ.get("RECIPIENT_EMAIL", "").strip()
+          sendgrid = os.environ.get("SENDGRID_API_KEY", "").strip()
+          resend = os.environ.get("RESEND_API_KEY", "").strip()
+          if not recipient or not (sendgrid or resend):
               print("Email configuration incomplete; skipping")
               exit(0)
           report = Path("DAILY_REVENUE_REPORT.md").read_text(encoding="utf-8")
-          resp = requests.post(
-              "https://api.sendgrid.com/v3/mail/send",
-              headers={"Authorization": f"Bearer {os.getenv('SENDGRID_API_KEY')}"},
-              json={
-                  "personalizations": [{"to": [{"email": os.getenv("RECIPIENT_EMAIL")}]}],
-                  "from": {"email": "reports@alreadyherellc.com"},
-                  "subject": "Daily Revenue Report",
-                  "content": [{"type": "text/html", "value": email_html(report)}],
-              },
-              timeout=15,
-          )
-          if not resp.ok:
-              print(f"::warning::SendGrid returned HTTP {resp.status_code}")
+          html = email_html(report)
+          subject = "Daily Revenue Report"
+          sender = "reports@alreadyherellc.com"
+          if sendgrid:
+              provider = "SendGrid"
+              url = "https://api.sendgrid.com/v3/mail/send"
+              headers = {"Authorization": f"Bearer {sendgrid}"}
+              payload = {
+                  "personalizations": [{"to": [{"email": recipient}]}],
+                  "from": {"email": sender},
+                  "subject": subject,
+                  "content": [{"type": "text/html", "value": html}],
+              }
+          else:
+              provider = "Resend"
+              url = "https://api.resend.com/emails"
+              headers = {
+                  "Authorization": f"Bearer {resend}",
+                  "User-Agent": "already-here-llc-mailer/1.0",
+              }
+              if run_id := os.getenv("GITHUB_RUN_ID"):
+                  headers["Idempotency-Key"] = f"profitengine-daily-report/{run_id}"
+              payload = {"from": sender, "to": [recipient], "subject": subject, "html": html}
+          try:
+              resp = requests.post(url, headers=headers, json=payload, timeout=15)
+          except requests.RequestException:
+              print(f"::warning::{provider} email submission could not be confirmed")
+          else:
+              if resp.ok:
+                  print(f"{provider} accepted the revenue email (HTTP {resp.status_code})")
+              else:
+                  print(f"::warning::{provider} returned HTTP {resp.status_code}")
           EOF
 
       - name: Send Slack revenue notification
