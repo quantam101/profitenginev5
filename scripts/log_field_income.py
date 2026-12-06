@@ -13,9 +13,9 @@ Examples:
       --client "Acme Clinics" --amount 2000 --status paid --paid-date 2026-10-22 --desc "October retainer"
   python3 scripts/log_field_income.py --mark-paid 20162091 --paid-date 2026-10-26
 
-The scheduled report reads the ledger from the repository, so a job only
-counts once the ledger is committed and pushed. --push does that for you
-(git add, commit and push of the ledger file only).
+Keep ledgers with payment dates out of public Git repositories. --push
+is only for a legacy ledger with no payment dates; generate cash reports
+from a private ledger.
 """
 
 import argparse
@@ -63,12 +63,16 @@ def append_row(path: str, row: dict) -> None:
         csv.DictWriter(f, fieldnames=header, extrasaction="ignore", restval="").writerow(row)
 
 
-def mark_paid(path: str, work_order: str, paid_date: str) -> int:
+def mark_paid(path: str, work_order: str | None, paid_date: str, *, row_number: int | None = None) -> int:
     """Record evidenced payment date; don't overwrite a dated or cancelled row."""
     header, rows = read_rows(path)
     changed = 0
-    for row in rows:
-        if (row.get("work_order") or "").strip() != work_order:
+    for index, row in enumerate(rows, start=1):
+        row_work_order = (row.get("work_order") or "").strip()
+        if row_number is not None:
+            if index != row_number or row_work_order:
+                continue
+        elif not work_order or row_work_order != work_order:
             continue
         status = (row.get("status") or "").strip().lower()
         if status not in {"completed", "approved", "paid"} or row.get("paid_date"):
@@ -99,8 +103,18 @@ def write_rows(path: str, header: list, rows: list) -> None:
         raise
 
 
+def contains_payment_dates(path: str) -> bool:
+    if not os.path.exists(path):
+        return False
+    with open(path, newline="", encoding="utf-8") as f:
+        return any((r.get("paid_date") or "").strip() for r in csv.DictReader(f))
+
+
 def push_ledger(path: str, message: str) -> bool:
-    """Commit and push only the ledger file. Returns True on success."""
+    """Commit and push only a legacy ledger without payment dates."""
+    if contains_payment_dates(path):
+        print("Refusing to push a ledger containing private payment dates.", file=sys.stderr)
+        return False
     directory = os.path.dirname(os.path.abspath(path)) or "."
 
     def git(*args):
@@ -122,13 +136,19 @@ def push_ledger(path: str, message: str) -> bool:
 
 
 def sync_reminder(path: str) -> None:
-    print(f"Not yet synced: commit and push {path} (or rerun with --push) so the scheduled report sees it.")
+    if contains_payment_dates(path):
+        print("Saved locally. Keep this payment-dated ledger out of Git.")
+    else:
+        print(f"Saved locally: {path}. Use --push only for an approved public-safe ledger.")
 
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--file", default=DEFAULT_FILE, help="ledger path (default: %(default)s)")
-    p.add_argument("--mark-paid", metavar="WORK_ORDER", help="mark every row for this work order as paid")
+    select = p.add_mutually_exclusive_group()
+    select.add_argument("--mark-paid", metavar="WORK_ORDER", help="record a payment by work order")
+    select.add_argument("--mark-paid-row", type=int, metavar="N",
+                        help="select one legacy row without a work order; data rows start at 1")
     p.add_argument("--paid-date", help="actual payment date YYYY-MM-DD (required with paid/--mark-paid)")
     p.add_argument("--date", default=None, help="work date YYYY-MM-DD (default: today, Arizona time)")
     p.add_argument("--platform", help='e.g. "Field Nation", "WorkMarket", "Direct"')
@@ -144,7 +164,16 @@ def parse_args(argv=None):
 def main(argv=None) -> int:
     args = parse_args(argv)
 
-    is_paid = bool(args.mark_paid) or args.status == "paid"
+    if args.mark_paid is not None:
+        args.mark_paid = args.mark_paid.strip()
+        if not args.mark_paid:
+            print("Use --mark-paid-row for a legacy row without a work order.", file=sys.stderr)
+            return 2
+    if args.mark_paid_row is not None and args.mark_paid_row < 1:
+        print("--mark-paid-row must be at least 1.", file=sys.stderr)
+        return 2
+    marking = args.mark_paid is not None or args.mark_paid_row is not None
+    is_paid = marking or args.status == "paid"
     if is_paid != bool(args.paid_date):
         print("--paid-date is required with paid/--mark-paid and only valid for payments", file=sys.stderr)
         return 2
@@ -156,13 +185,14 @@ def main(argv=None) -> int:
             print("--paid-date must be an actual date (YYYY-MM-DD), not in the future", file=sys.stderr)
             return 2
 
-    if args.mark_paid:
-        n = mark_paid(args.file, args.mark_paid, args.paid_date)
-        print(f"Marked {n} row(s) paid for work order {args.mark_paid}")
+    if args.push and (is_paid or contains_payment_dates(args.file)):
+        print("Refusing --push for a ledger with private payment dates.", file=sys.stderr)
+        return 2
+    if marking:
+        n = mark_paid(args.file, args.mark_paid, args.paid_date, row_number=args.mark_paid_row)
+        print(f"Marked {n} selected row(s) paid")
         if not n:
             return 1
-        if args.push:
-            return 0 if push_ledger(args.file, f"field income: mark {args.mark_paid} paid") else 3
         sync_reminder(args.file)
         return 0
 
@@ -176,7 +206,7 @@ def main(argv=None) -> int:
 
     date = args.date or today_phoenix()
     try:
-        datetime.strptime(date, "%Y-%m-%d")
+        date = datetime.strptime(date, "%Y-%m-%d").date().isoformat()
     except ValueError:
         print("--date must be YYYY-MM-DD", file=sys.stderr)
         return 2

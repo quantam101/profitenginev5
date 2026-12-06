@@ -4,7 +4,11 @@ Use the Arizona work date for work logged and the actual payment date for
 field cash collected. Do not treat a completed or approved work order as a
 payment. Existing paid rows without a payment date stay out of dated cash
 totals; establish the date from a payment record before backfilling it.
-A paid row represents payment in full, not installments.
+A paid row represents payment in full, not installments. For a verified
+payment with no work-order ID, use `--mark-paid-row N` instead of
+`--mark-paid`. Count CSV data records from 1, excluding the header. Confirm
+the row in the private ledger before updating it. The CLI rejects `--push`
+for payment-dated ledgers.
 
 For a private, Stripe-off run, keep the actual ledger outside the public
 repository. Work orders and payment evidence must not be pushed to GitHub.

@@ -256,5 +256,44 @@ def test_public_report_withholds_payment_figures(tmp_path, monkeypatch):
     assert "cash_collected_today" not in out["metrics"]["field"]
 
 
+def test_legacy_work_date_round_trips(tmp_path, monkeypatch):
+    log = _load("log_field_legacy_work_date", "scripts/log_field_income.py")
+    p = _ledger(tmp_path, [
+        ["2026-10-8", "Mock", "Mock", "A", "", "125", "paid", "2026-10-21"],
+    ], dated=True)
+    args = ["--file", str(p), "--platform", "Mock", "--client", "Mock", "--amount", "10",
+            "--date", "2026-10-9", "--status", "paid", "--paid-date", "2026-10-21"]
+    assert log.main(args) == 0
+    with p.open() as f:
+        assert list(csv.DictReader(f))[-1]["date"] == "2026-10-09"
+    t = _tracker(monkeypatch, p)
+    assert t.fetch_field_income()["cash_collected_today"] == 135
+
+
+def test_legacy_blank_order_updates_only_selected_row(tmp_path):
+    log = _load("log_field_blank_id", "scripts/log_field_income.py")
+    p = _ledger(tmp_path, [["2026-10-20", "Mock", "A", "", "", "125", "paid"],
+                           ["2026-10-20", "Mock", "B", "", "", "500", "paid"],
+                           ["2026-10-20", "Mock", "C", "C", "", "200", "paid"]])
+    args = ["--file", str(p), "--paid-date", "2026-10-21"]
+    assert log.main([*args, "--mark-paid", ""]) == 2
+    assert log.main([*args, "--mark-paid-row", "3"]) == 1
+    assert log.main([*args, "--mark-paid-row", "2"]) == 0
+    with p.open() as f:
+        assert [r["paid_date"] for r in csv.DictReader(f)] == ["", "2026-10-21", ""]
+
+
+def test_payment_dated_ledger_never_pushes(tmp_path):
+    log = _load("log_field_no_push_private", "scripts/log_field_income.py")
+    p = _ledger(tmp_path, [["2026-10-20", "Mock", "A", "A", "", "10", "paid", "2026-10-21"]],
+                dated=True)
+    before = p.read_bytes()
+    args = ["--file", str(p), "--push"]
+    assert log.main([*args, "--mark-paid", "A", "--paid-date", "2026-10-22"]) == 2
+    assert log.main([*args, "--platform", "Mock", "--client", "Mock", "--amount", "10"]) == 2
+    assert not log.push_ledger(str(p), "must not publish")
+    assert p.read_bytes() == before
+
+
 if __name__ == "__main__":
     sys.exit(__import__("pytest").main([__file__, "-q"]))

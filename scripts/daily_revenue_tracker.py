@@ -315,7 +315,7 @@ class RevenueTracker:
                         continue
                     date = (row.get("date") or "").strip()
                     try:
-                        date = calendar_date.fromisoformat(date).isoformat()
+                        date = datetime.strptime(date, "%Y-%m-%d").date().isoformat()
                         amount = float((row.get("amount_usd") or "").replace("$", "").replace(",", ""))
                         if not isfinite(amount):
                             raise ValueError("non-finite amount")
