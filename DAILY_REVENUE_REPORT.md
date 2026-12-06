@@ -18,4 +18,4 @@
 | Beehiiv revenue | — | Not measured |
 
 Gross provider activity is not cash deposited. These figures are not added together.
-**Generated (UTC):** 2026-12-06T17:12:07.512284+00:00
+**Generated (UTC):** 2026-12-06T18:15:46.174169+00:00
