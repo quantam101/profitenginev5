@@ -6,10 +6,12 @@ Designed to run as a scheduled job (cron or GitHub Actions).
 """
 
 import csv
+from copy import deepcopy
 import json
 import os
 import requests
-from datetime import datetime, timedelta
+from datetime import date as calendar_date, datetime, timedelta, timezone
+from math import isfinite
 from zoneinfo import ZoneInfo
 from typing import Dict, Any, Optional
 import sys
@@ -17,6 +19,7 @@ import sys
 # Configuration from environment variables
 GUMROAD_TOKEN = os.getenv("GUMROAD_ACCESS_TOKEN") or os.getenv("GUMROAD_API_KEY")
 STRIPE_KEY = os.getenv("STRIPE_SECRET_KEY")
+TRACK_STRIPE = os.getenv("REVENUE_TRACK_STRIPE", "1").strip().lower() not in {"0", "false", "no", "off"}
 YOUTUBE_API_KEY = os.getenv("YOUTUBE_API_KEY")
 YT_CLIENT_ID = os.getenv("YOUTUBE_CLIENT_ID", "").strip()
 YT_CLIENT_SECRET = os.getenv("YOUTUBE_CLIENT_SECRET", "").strip()
@@ -40,16 +43,18 @@ TRACK_YOUTUBE = os.getenv("REVENUE_TRACK_YOUTUBE", "").strip().lower() in {"1", 
 
 class RevenueTracker:
     def __init__(self):
+        now = datetime.now(timezone.utc)
         self.data = {
-            "timestamp": datetime.utcnow().isoformat(),
-            "date": datetime.utcnow().strftime("%Y-%m-%d"),
+            "timestamp": now.isoformat(),
+            "date": now.date().isoformat(),
             "metrics": {}
         }
         self.errors = []      # a configured source failed
         self.skipped = []     # a source is not configured; not a failure
+        self.source_status = {}
         self.warnings = []    # a non-revenue metric failed
         # Arizona calendar day that field income is reported against.
-        self.business_date = datetime.now(BUSINESS_TZ).strftime("%Y-%m-%d")
+        self.business_date = now.astimezone(BUSINESS_TZ).date().isoformat()
 
     def fetch_gumroad_sales(self) -> Dict[str, Any]:
         """Fetch hourly sales data from Gumroad."""
@@ -103,7 +108,10 @@ class RevenueTracker:
                 timeout=10
             )
             if sales_response.status_code == 200:
-                for sale in sales_response.json().get("sales", []):
+                sales_page = sales_response.json()
+                if sales_page.get("next_page_url"):
+                    self.errors.append("Gumroad sales window is incomplete (more pages)")
+                for sale in sales_page.get("sales", []):
                     try:
                         created = datetime.strptime(sale.get("created_at", ""), "%Y-%m-%dT%H:%M:%SZ")
                     except ValueError:
@@ -133,6 +141,8 @@ class RevenueTracker:
     def fetch_stripe_payments(self) -> Dict[str, Any]:
         """Fetch payment data from Stripe."""
         try:
+            if not TRACK_STRIPE:
+                return {}
             if not STRIPE_KEY:
                 self.skipped.append("STRIPE_SECRET_KEY not set")
                 return {}
@@ -140,7 +150,7 @@ class RevenueTracker:
             headers = {"Authorization": f"Bearer {STRIPE_KEY}"}
 
             # Get charges from last 24 hours
-            yesterday = int((datetime.utcnow() - timedelta(days=1)).timestamp())
+            yesterday = int((datetime.now(timezone.utc) - timedelta(days=1)).timestamp())
             response = requests.get(
                 "https://api.stripe.com/v1/charges",
                 headers=headers,
@@ -152,7 +162,10 @@ class RevenueTracker:
                 self.errors.append(f"Stripe API error: {response.status_code}")
                 return {}
 
-            charges = response.json().get("data", [])
+            page = response.json()
+            charges = page["data"]
+            if page.get("has_more"):
+                self.errors.append("Stripe charges window is incomplete (more pages)")
 
             stripe_data = {
                 "total_revenue": 0,
@@ -283,7 +296,9 @@ class RevenueTracker:
             today = self.business_date
             month = today[:7]
             year = today[:4]
-            last_24h = month_to_date = year_to_date = unpaid = 0.0
+            logged_today = month_to_date = year_to_date = unpaid = 0.0
+            collected_today = collected_mtd = undated_paid = 0.0
+            undated_count = 0
             jobs_mtd = 0
             by_platform: Dict[str, float] = {}
             by_client: Dict[str, float] = {}
@@ -300,17 +315,19 @@ class RevenueTracker:
                         continue
                     date = (row.get("date") or "").strip()
                     try:
-                        datetime.strptime(date, "%Y-%m-%d")
+                        date = datetime.strptime(date, "%Y-%m-%d").date().isoformat()
                         amount = float((row.get("amount_usd") or "").replace("$", "").replace(",", ""))
+                        if not isfinite(amount):
+                            raise ValueError("non-finite amount")
                     except ValueError:
                         self.errors.append(f"Field income ledger line {line_no}: bad date or amount")
                         continue
                     rows += 1
                     if date == today:
-                        last_24h += amount
-                    if date.startswith(year):
+                        logged_today += amount
+                    if date <= today and date.startswith(year):
                         year_to_date += amount
-                    if date.startswith(month):
+                    if date <= today and date.startswith(month):
                         month_to_date += amount
                         jobs_mtd += 1
                         platform = (row.get("platform") or "unknown").strip() or "unknown"
@@ -318,12 +335,37 @@ class RevenueTracker:
                         by_platform[platform] = round(by_platform.get(platform, 0) + amount, 2)
                         by_client[client] = round(by_client.get(client, 0) + amount, 2)
                     if status != "paid":
-                        unpaid += amount
+                        if date <= today:
+                            unpaid += amount
+                        continue
+                    payment_date = (row.get("paid_date") or "").strip()
+                    if not payment_date:
+                        if date <= today:
+                            undated_paid += amount
+                            undated_count += 1
+                        continue
+                    try:
+                        payment_date = calendar_date.fromisoformat(payment_date).isoformat()
+                    except ValueError:
+                        self.errors.append(f"Field income ledger line {line_no}: invalid payment date")
+                        undated_paid += amount
+                        undated_count += 1
+                        continue
+                    if payment_date == today:
+                        collected_today += amount
+                    if payment_date <= today and payment_date.startswith(month):
+                        collected_mtd += amount
             return {
                 "source_file": FIELD_INCOME_FILE,
                 "business_date": today,
-                "total_revenue": round(last_24h, 2),
-                "last_24h": {"revenue": round(last_24h, 2)},
+                "work_logged_today": round(logged_today, 2),
+                "cash_collected_today": round(collected_today, 2),
+                "cash_collected_mtd": round(collected_mtd, 2),
+                "undated_paid_total": round(undated_paid, 2),
+                "undated_paid_count": undated_count,
+                # Older machine consumers: these are WORK amounts, not cash.
+                "total_revenue": round(logged_today, 2),
+                "last_24h": {"revenue": round(logged_today, 2)},
                 "month_to_date": round(month_to_date, 2),
                 "year_to_date": round(year_to_date, 2),
                 "jobs_month_to_date": jobs_mtd,
@@ -337,51 +379,59 @@ class RevenueTracker:
             return {}
 
     def calculate_consolidated_metrics(self) -> Dict[str, Any]:
-        """Calculate consolidated daily revenue and metrics."""
-        metrics = self.data.get("metrics", {})
-        breakdown = {
-            "field": metrics.get("field", {}).get("last_24h", {}).get("revenue", 0),
-            "gumroad": metrics.get("gumroad", {}).get("last_24h", {}).get("revenue", 0),
-            "stripe": metrics.get("stripe", {}).get("total_revenue", 0),
-            "email": metrics.get("email", {}).get("revenue_from_email", 0),
-        }
-        if "youtube" in metrics:
-            breakdown["youtube"] = metrics.get("youtube", {}).get("revenue_24h", 0)
-
-        tracked = [name for name in breakdown if metrics.get(name)]
+        """Do not sum work values, receipts, and gross sales across unlike windows."""
+        metrics = self.data["metrics"]
         field = metrics.get("field", {})
         return {
-            "total_revenue_24h": round(sum(breakdown.values()), 2),
-            "active_revenue_streams": len(tracked),
-            "tracked_streams": len(breakdown),
-            "revenue_breakdown": breakdown,
-            "field_month_to_date": field.get("month_to_date", 0),
-            "field_year_to_date": field.get("year_to_date", 0),
-            "field_unpaid_total": field.get("unpaid_total", 0),
+            "field_business_date": self.business_date,
+            "field_ledger_status": self.source_status.get("field"),
+            "field_work_logged_today": field.get("work_logged_today"),
+            "field_cash_collected_today": field.get("cash_collected_today"),
+            "field_cash_collected_mtd": field.get("cash_collected_mtd"),
+            "field_undated_paid_total": field.get("undated_paid_total"),
+            "field_undated_paid_count": field.get("undated_paid_count"),
+            "field_month_to_date": field.get("month_to_date"),
+            "field_year_to_date": field.get("year_to_date"),
+            "field_unpaid_total": field.get("unpaid_total"),
+            "revenue_breakdown": {
+                "field": field.get("cash_collected_today"),
+                "gumroad": metrics.get("gumroad", {}).get("last_24h", {}).get("revenue"),
+                "stripe": metrics.get("stripe", {}).get("total_revenue"),
+                "email": None,
+                **({"youtube": None} if TRACK_YOUTUBE else {}),
+            },
+            "source_status": dict(self.source_status),
         }
 
+    def collect(self, name, fetch, enabled=True, measures_revenue=True):
+        if not enabled:
+            self.source_status[name] = "disabled"
+            return
+        before_errors, before_skips = len(self.errors), len(self.skipped)
+        result = self.data["metrics"][name] = fetch()
+        if not result:
+            state = "not_configured" if len(self.skipped) > before_skips else "unavailable"
+        elif not measures_revenue:
+            state = "not_measured"
+        elif len(self.errors) > before_errors or result.get("undated_paid_count"):
+            state = "partial"
+        else:
+            state = "observed"
+        self.source_status[name] = state
+
     def aggregate_all_metrics(self) -> Dict[str, Any]:
-        """Fetch all metrics from all sources."""
+        """Fetch metrics and record the quality of each source separately."""
         print("Starting revenue tracking aggregation...")
-
-        self.data["metrics"]["field"] = self.fetch_field_income()
-        print("✓ Field income ledger read")
-
-        self.data["metrics"]["gumroad"] = self.fetch_gumroad_sales()
-        print("✓ Gumroad metrics fetched")
-
-        self.data["metrics"]["stripe"] = self.fetch_stripe_payments()
-        print("✓ Stripe metrics fetched")
-
+        self.collect("field", self.fetch_field_income)
+        self.collect("gumroad", self.fetch_gumroad_sales)
+        self.collect("stripe", self.fetch_stripe_payments, enabled=TRACK_STRIPE)
         if TRACK_YOUTUBE:
-            self.data["metrics"]["youtube"] = self.fetch_youtube_metrics()
-            print("✓ YouTube metrics fetched")
-
-        self.data["metrics"]["email"] = self.fetch_email_metrics()
-        print("✓ Email metrics fetched")
-
-        # Calculate consolidated metrics
+            self.collect("youtube", self.fetch_youtube_metrics, measures_revenue=False)
+        self.collect("email", self.fetch_email_metrics, measures_revenue=False)
         self.data["consolidated"] = self.calculate_consolidated_metrics()
+        for name in ("stripe", "gumroad"):
+            if self.source_status[name] == "partial":
+                self.data["consolidated"]["revenue_breakdown"][name] = None
 
         # Add errors to report
         if self.errors:
@@ -394,31 +444,44 @@ class RevenueTracker:
 
         return self.data
 
+    def report_for_output(self):
+        if os.getenv("REVENUE_PUBLIC_RUN") != "1":
+            return self.data
+        report = deepcopy(self.data)
+        field = report["metrics"].get("field", {})
+        for key in ("cash_collected_today", "cash_collected_mtd", "undated_paid_total", "undated_paid_count"):
+            field.pop(key, None)
+        consolidated = report["consolidated"]
+        for key in ("field_cash_collected_today", "field_cash_collected_mtd",
+                    "field_undated_paid_total", "field_undated_paid_count"):
+            consolidated[key] = None
+        consolidated["revenue_breakdown"]["field"] = None
+        consolidated["source_status"]["field"] = "private"
+        return report
+
     def save_report(self, output_file: Optional[str] = None) -> str:
         """Save the report to a JSON file."""
         if not output_file:
             output_file = f"daily_revenue_{self.data['date']}.json"
 
         with open(output_file, 'w') as f:
-            json.dump(self.data, f, indent=2)
+            json.dump(self.report_for_output(), f, indent=2, allow_nan=False)
 
         print(f"✓ Report saved to {output_file}")
         return output_file
 
     def print_summary(self):
         """Print a summary to console."""
-        consolidated = self.data.get("consolidated", {})
+        consolidated = self.report_for_output()["consolidated"]
 
         print("\n" + "="*60)
         print(f"DAILY REVENUE SUMMARY - {self.data['date']}")
         print("="*60)
-        print(f"Total Revenue (24h): ${consolidated.get('total_revenue_24h', 0):.2f}")
-        print(f"Active Streams: {consolidated.get('active_revenue_streams', 0)}/{consolidated.get('tracked_streams', 0)}")
-        print(f"Field income MTD: ${consolidated.get('field_month_to_date', 0):.2f}  YTD: ${consolidated.get('field_year_to_date', 0):.2f}  unpaid: ${consolidated.get('field_unpaid_total', 0):.2f}")
-        print("\nRevenue Breakdown:")
-
-        for stream, amount in consolidated.get("revenue_breakdown", {}).items():
-            print(f"  {stream.capitalize():20} ${amount:>10.2f}")
+        for stream, amount in consolidated["revenue_breakdown"].items():
+            state = consolidated["source_status"][stream]
+            if state == "partial" and stream != "field":
+                amount = None
+            print(f"  {stream}: " + (f"${amount:,.2f}" if amount is not None else "—") + f" ({state})")
 
         print("="*60 + "\n")
 
@@ -434,7 +497,10 @@ def main():
         tracker.print_summary()
 
         # Save report
-        tracker.save_report()
+        report_path = tracker.save_report()
+        if output_file := os.getenv("GITHUB_OUTPUT"):
+            with open(output_file, "a", encoding="utf-8") as f:
+                f.write(f"report_path={report_path}\n")
 
         # Return success
         sys.exit(0)
