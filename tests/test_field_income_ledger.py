@@ -17,11 +17,11 @@ def _load(name, rel):
     return mod
 
 
-def _ledger(tmp_path, rows):
+def _ledger(tmp_path, rows, dated=False):
     path = tmp_path / "field_income.csv"
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["date", "platform", "client", "work_order", "description", "amount_usd", "status"])
+        w.writerow(["date", "platform", "client", "work_order", "description", "amount_usd", "status"] + (["paid_date"] if dated else []))
         w.writerows(rows)
     return path
 
@@ -84,9 +84,12 @@ def test_unconfigured_sources_are_skipped_not_errors(tmp_path, monkeypatch):
     assert "errors" not in data
     assert "youtube" not in data["metrics"]
     assert "affiliates" not in data["metrics"] and "trading" not in data["metrics"]
-    assert data["consolidated"]["revenue_breakdown"]["field"] == 130.0
-    assert data["consolidated"]["total_revenue_24h"] == 130.0
-    assert data["consolidated"]["active_revenue_streams"] == 1
+    c = data["consolidated"]
+    assert c["field_work_logged_today"] == 130.0
+    assert c["revenue_breakdown"]["field"] == 0
+    assert c["revenue_breakdown"]["stripe"] is None
+    assert c["source_status"]["stripe"] == "not_configured"
+    assert "total_revenue_24h" not in c
     assert len(data["not_configured"]) >= 3
 
 
@@ -99,10 +102,10 @@ def test_logger_appends_and_marks_paid(tmp_path):
     rows = list(csv.DictReader(open(path, encoding="utf-8")))
     assert rows == [{"date": "2026-10-21", "platform": "Field Nation", "client": "Retail Tech",
                      "work_order": "20162091", "description": "register install",
-                     "amount_usd": "130.00", "status": "completed"}]
-    assert log.main(["--file", str(path), "--mark-paid", "20162091"]) == 0
+                     "amount_usd": "130.00", "status": "completed", "paid_date": ""}]
+    assert log.main(["--file", str(path), "--mark-paid", "20162091", "--paid-date", "2026-10-23"]) == 0
     assert list(csv.DictReader(open(path, encoding="utf-8")))[0]["status"] == "paid"
-    assert log.main(["--file", str(path), "--mark-paid", "nope"]) == 1
+    assert log.main(["--file", str(path), "--mark-paid", "nope", "--paid-date", "2026-10-23"]) == 1
 
 
 def test_logger_rejects_bad_input(tmp_path):
@@ -138,10 +141,11 @@ def test_mark_paid_keeps_extra_columns(tmp_path):
         w.writerow(["date", "platform", "client", "work_order", "description", "amount_usd", "status", "invoice_url"])
         w.writerow(["2026-10-20", "Direct", "Acme", "INV-1", "retainer", "2000", "completed", "https://inv/1"])
         w.writerow(["2026-10-20", "Field Nation", "ITI", "2", "swap", "150", "completed", "https://inv/2"])
-    assert log.main(["--file", str(path), "--mark-paid", "INV-1"]) == 0
+    assert log.main(["--file", str(path), "--mark-paid", "INV-1", "--paid-date", "2026-10-23"]) == 0
     rows = list(csv.DictReader(open(path, encoding="utf-8")))
     assert len(rows) == 2
     assert rows[0]["status"] == "paid" and rows[0]["invoice_url"] == "https://inv/1"
+    assert rows[0]["paid_date"] == "2026-10-23"
     assert rows[1]["status"] == "completed" and rows[1]["invoice_url"] == "https://inv/2"
     # appending to a ledger with extra columns keeps the header intact
     assert log.main(["--file", str(path), "--platform", "FN", "--client", "X", "--amount", "50",
@@ -188,6 +192,68 @@ def test_logger_push_commits_and_pushes_only_the_ledger(tmp_path):
     files = subprocess.run(["git", "--git-dir", str(remote), "show", "--name-only", "--format=", "HEAD"],
                            check=True, capture_output=True, text=True).stdout.split()
     assert files == ["data/field_income.csv"]
+
+
+def test_field_collection_date_is_not_job_date(tmp_path, monkeypatch):
+    rows = [
+        ["2026-10-21", "Test", "Mock", "A", "", "650", "approved", ""],
+        ["2026-10-21", "Test", "Mock", "B", "", "150", "paid", "2026-10-22"],
+        ["2026-10-20", "Test", "Mock", "C", "", "99", "paid", "2026-10-21"],
+        ["2026-10-19", "Test", "Mock", "D", "", "35", "paid", ""],
+        ["2026-10-21", "Test", "Mock", "E", "", "25", "void", ""],
+    ]
+    t = _tracker(monkeypatch, _ledger(tmp_path, rows, dated=True))
+    t.collect("field", t.fetch_field_income)
+    c = t.calculate_consolidated_metrics()
+    assert c["field_work_logged_today"] == 800
+    assert c["field_cash_collected_today"] == 99
+    assert c["field_undated_paid_total"] == 35
+    assert c["field_unpaid_total"] == 650
+    assert c["source_status"]["field"] == "partial"
+
+
+def test_stripe_off_never_calls_api_and_zero_is_distinct(tmp_path, monkeypatch):
+    monkeypatch.setenv("REVENUE_TRACK_STRIPE", "0")
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "test-only")
+    monkeypatch.setattr("requests.get", lambda *a, **k: (_ for _ in ()).throw(AssertionError("unexpected request")))
+    t = _tracker(monkeypatch, _ledger(tmp_path, []))
+    assert t.fetch_stripe_payments() == {}
+    from types import SimpleNamespace
+    monkeypatch.setenv("REVENUE_TRACK_STRIPE", "1")
+    t = _tracker(monkeypatch, _ledger(tmp_path, []))
+    monkeypatch.setattr("requests.get", lambda *a, **k: SimpleNamespace(status_code=200, json=lambda: {"data": []}))
+    t.collect("stripe", t.fetch_stripe_payments)
+    c = t.calculate_consolidated_metrics()
+    assert c["source_status"]["stripe"] == "observed"
+    assert c["revenue_breakdown"]["stripe"] == 0
+
+
+def test_mark_paid_requires_verified_date_and_preserves_existing(tmp_path):
+    log = _load("log_field_income_dated", "scripts/log_field_income.py")
+    path = _ledger(tmp_path, [["2026-10-20", "Test", "Mock", "C", "", "99", "paid", ""],
+                              ["2026-10-20", "Test", "Mock", "D", "", "88", "cancelled", ""]], dated=True)
+    base = ["--file", str(path), "--mark-paid"]
+    assert log.main([*base, "C"]) == 2
+    assert log.main([*base, "C", "--paid-date", "2026-10-21"]) == 0
+    assert log.main([*base, "C", "--paid-date", "2026-10-22"]) == 1
+    assert log.main([*base, "D", "--paid-date", "2026-10-21"]) == 1
+    with path.open() as f:
+        rows = list(csv.DictReader(f))
+    assert [(r["status"], r["paid_date"]) for r in rows] == [("paid", "2026-10-21"), ("cancelled", "")]
+
+
+def test_public_report_withholds_payment_figures(tmp_path, monkeypatch):
+    monkeypatch.setenv("REVENUE_PUBLIC_RUN", "1")
+    t = _tracker(monkeypatch, _ledger(tmp_path, [
+        ["2026-10-20", "Test", "Mock", "C", "", "99", "paid", "2026-10-21"]
+    ], dated=True))
+    t.collect("field", t.fetch_field_income)
+    t.data["consolidated"] = t.calculate_consolidated_metrics()
+    assert t.data["consolidated"]["field_cash_collected_today"] == 99
+    out = t.report_for_output()
+    assert out["consolidated"]["field_cash_collected_today"] is None
+    assert out["consolidated"]["revenue_breakdown"]["field"] is None
+    assert "cash_collected_today" not in out["metrics"]["field"]
 
 
 if __name__ == "__main__":

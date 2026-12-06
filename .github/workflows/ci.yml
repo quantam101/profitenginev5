@@ -50,6 +50,8 @@ jobs:
         run: npm run test:agent-evals
       - name: Content eval regression gate
         run: npm run eval:content
+      - name: Field revenue and learning-signal regression tests
+        run: python -m pytest tests/test_field_income_ledger.py tests/test_learning_signals.py -q
       - name: Growth experiment tests
         run: npm run test:growth-experiments
       - name: Frontend lint

@@ -10,8 +10,8 @@ Examples:
       --client "Retail Tech" --wo 20162091 --amount 130 \
       --desc "Holiday register install, Chandler"
   python3 scripts/log_field_income.py --date 2026-10-21 --platform Direct \
-      --client "Acme Clinics" --amount 2000 --status paid --desc "October retainer"
-  python3 scripts/log_field_income.py --mark-paid 20162091 --push
+      --client "Acme Clinics" --amount 2000 --status paid --paid-date 2026-10-22 --desc "October retainer"
+  python3 scripts/log_field_income.py --mark-paid 20162091 --paid-date 2026-10-26
 
 The scheduled report reads the ledger from the repository, so a job only
 counts once the ledger is committed and pushed. --push does that for you
@@ -24,10 +24,11 @@ import os
 import subprocess
 import sys
 import tempfile
-from datetime import datetime
+from datetime import date as calendar_date, datetime
+from math import isfinite
 from zoneinfo import ZoneInfo
 
-COLUMNS = ["date", "platform", "client", "work_order", "description", "amount_usd", "status"]
+COLUMNS = ["date", "platform", "client", "work_order", "description", "amount_usd", "status", "paid_date"]
 STATUSES = ["completed", "approved", "paid", "cancelled"]
 DEFAULT_FILE = os.getenv("FIELD_INCOME_FILE", "data/field_income.csv")
 
@@ -43,32 +44,47 @@ def ensure_ledger(path: str) -> None:
             csv.writer(f).writerow(COLUMNS)
 
 
-def append_row(path: str, row: dict) -> None:
-    ensure_ledger(path)
-    with open(path, newline="", encoding="utf-8") as f:
-        header = next(csv.reader(f), COLUMNS)
-    with open(path, "a", newline="", encoding="utf-8") as f:
-        csv.DictWriter(f, fieldnames=header, extrasaction="ignore", restval="").writerow(row)
-
-
-def mark_paid(path: str, work_order: str) -> int:
-    """Set status=paid on every row for this work order.
-
-    Keeps the file's own header (including any extra columns) and writes a
-    temporary file first, replacing the ledger only once the write succeeds.
-    """
+def read_rows(path: str):
     ensure_ledger(path)
     with open(path, newline="", encoding="utf-8") as f:
         reader = csv.DictReader(f)
         header = list(reader.fieldnames or COLUMNS)
         rows = list(reader)
+    return header, rows
+
+
+def append_row(path: str, row: dict) -> None:
+    header, rows = read_rows(path)
+    if "paid_date" not in header:
+        header.append("paid_date")
+        write_rows(path, header, [*rows, row])
+        return
+    with open(path, "a", newline="", encoding="utf-8") as f:
+        csv.DictWriter(f, fieldnames=header, extrasaction="ignore", restval="").writerow(row)
+
+
+def mark_paid(path: str, work_order: str, paid_date: str) -> int:
+    """Record evidenced payment date; don't overwrite a dated or cancelled row."""
+    header, rows = read_rows(path)
     changed = 0
     for row in rows:
-        if (row.get("work_order") or "").strip() == work_order and row.get("status") != "paid":
-            row["status"] = "paid"
-            changed += 1
-    if not changed:
-        return 0
+        if (row.get("work_order") or "").strip() != work_order:
+            continue
+        status = (row.get("status") or "").strip().lower()
+        if status not in {"completed", "approved", "paid"} or row.get("paid_date"):
+            continue
+        row["status"] = "paid"
+        row["paid_date"] = paid_date
+        changed += 1
+    if changed:
+        if "paid_date" not in header:
+            header.append("paid_date")
+        write_rows(path, header, rows)
+    return changed
+
+
+def write_rows(path: str, header: list, rows: list) -> None:
+    """Rewrite the ledger atomically while retaining all other columns."""
     directory = os.path.dirname(os.path.abspath(path))
     fd, tmp = tempfile.mkstemp(prefix=".field_income.", suffix=".csv", dir=directory)
     try:
@@ -81,7 +97,6 @@ def mark_paid(path: str, work_order: str) -> int:
         if os.path.exists(tmp):
             os.unlink(tmp)
         raise
-    return changed
 
 
 def push_ledger(path: str, message: str) -> bool:
@@ -114,6 +129,7 @@ def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--file", default=DEFAULT_FILE, help="ledger path (default: %(default)s)")
     p.add_argument("--mark-paid", metavar="WORK_ORDER", help="mark every row for this work order as paid")
+    p.add_argument("--paid-date", help="actual payment date YYYY-MM-DD (required with paid/--mark-paid)")
     p.add_argument("--date", default=None, help="work date YYYY-MM-DD (default: today, Arizona time)")
     p.add_argument("--platform", help='e.g. "Field Nation", "WorkMarket", "Direct"')
     p.add_argument("--client", help='e.g. "Retail Tech"')
@@ -128,8 +144,20 @@ def parse_args(argv=None):
 def main(argv=None) -> int:
     args = parse_args(argv)
 
+    is_paid = bool(args.mark_paid) or args.status == "paid"
+    if is_paid != bool(args.paid_date):
+        print("--paid-date is required with paid/--mark-paid and only valid for payments", file=sys.stderr)
+        return 2
+    if args.paid_date:
+        try:
+            if calendar_date.fromisoformat(args.paid_date).isoformat() != args.paid_date or args.paid_date > today_phoenix():
+                raise ValueError
+        except ValueError:
+            print("--paid-date must be an actual date (YYYY-MM-DD), not in the future", file=sys.stderr)
+            return 2
+
     if args.mark_paid:
-        n = mark_paid(args.file, args.mark_paid)
+        n = mark_paid(args.file, args.mark_paid, args.paid_date)
         print(f"Marked {n} row(s) paid for work order {args.mark_paid}")
         if not n:
             return 1
@@ -142,7 +170,7 @@ def main(argv=None) -> int:
     if missing:
         print(f"Missing required option(s): {', '.join('--' + m for m in missing)}", file=sys.stderr)
         return 2
-    if args.amount <= 0:
+    if not isfinite(args.amount) or args.amount <= 0:
         print("--amount must be greater than 0", file=sys.stderr)
         return 2
 
@@ -161,6 +189,7 @@ def main(argv=None) -> int:
         "description": args.desc.strip(),
         "amount_usd": f"{args.amount:.2f}",
         "status": args.status,
+        "paid_date": args.paid_date or "",
     }
     append_row(args.file, row)
     print(f"Logged ${row['amount_usd']} from {row['client']} ({row['platform']}) on {date} to {args.file}")
