@@ -202,7 +202,7 @@ jobs:
       - name: Install k6
         uses: grafana/setup-k6-action@c47136d33d365efbeb9ae7266908b5dcf98cdece # v1.3.0
         with:
-          k6-version: v1.7.1
+          k6-version: '1.7.1'
       - name: Run k6 smoke
         env:
           BASE_URL: "http://127.0.0.1:8001"
