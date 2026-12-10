@@ -1,7 +1,7 @@
 # Daily Revenue Report
 
-**Field business date (Arizona):** 2026-12-09
-**Run date (UTC):** 2026-12-09
+**Field business date (Arizona):** 2026-12-10
+**Run date (UTC):** 2026-12-10
 
 - Work logged on field business date: $0.00
 - Field cash collected on that payment date: —
@@ -18,4 +18,4 @@
 | Beehiiv revenue | — | Not measured |
 
 Gross provider activity is not cash deposited. These figures are not added together.
-**Generated (UTC):** 2026-12-09T21:53:02.971787+00:00
+**Generated (UTC):** 2026-12-10T23:38:19.177930+00:00
