@@ -418,26 +418,12 @@ jobs:
                   print(f"::warning::{provider} returned HTTP {resp.status_code}")
           EOF
 
-      - name: Send Slack revenue notification
+      - name: Record Slack revenue delivery
+        continue-on-error: true # Optional delivery must not block the report commit.
         env:
           SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK_REVENUE_ALERTS }}
-        run: |
-          python3 << 'EOF'
-          import os
-          from pathlib import Path
-          import requests
-
-          webhook = os.getenv("SLACK_WEBHOOK")
-          if not webhook:
-              print("Slack webhook not configured; skipping")
-              exit(0)
-          report = Path("DAILY_REVENUE_REPORT.md").read_text(encoding="utf-8")
-          resp = requests.post(webhook, json={"text": "Daily Revenue Report",
-              "blocks": [{"type": "section", "text": {"type": "plain_text", "text": report}}]},
-              timeout=10)
-          if not resp.ok:
-              print(f"::warning::Slack returned HTTP {resp.status_code}")
-          EOF
+          PROFITENGINE_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 scripts/notify_revenue_slack.py
 
       - name: Commit report to repository
         if: steps.tracker.outcome == 'success'
