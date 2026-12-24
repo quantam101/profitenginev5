@@ -66,21 +66,34 @@ def _private_file(path):
     os.close(fd)
 
 
-def open_db(path):
+def open_db(path, *, create=False):
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    created = False
+    if create:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            _private_file(path)
+            created = True
+        except FileExistsError:
+            pass
+    if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077:
+        raise ValueError('database must be an existing private, regular file; use seed to initialize')
+    conn = sqlite3.connect(path.resolve().as_uri()+'?mode=rw', uri=True, isolation_level=None, timeout=15)
     try:
-        _private_file(path)
-    except FileExistsError:
-        if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077:
-            raise ValueError('database must be a private, regular file')
-    conn = sqlite3.connect(path, isolation_level=None, timeout=15)
-    conn.row_factory = sqlite3.Row
-    conn.execute('PRAGMA journal_mode='+safe_journal_mode(sqlite3.sqlite_version_info))
-    conn.execute('PRAGMA synchronous=FULL')
-    conn.execute('PRAGMA foreign_keys=ON')
-    conn.executescript(SCHEMA)
-    return conn
+        conn.row_factory = sqlite3.Row
+        if not created:
+            tables={r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if not {'drafts','metrics'}.issubset(tables):
+                raise ValueError('not an initialized content outbox')
+        conn.execute('PRAGMA journal_mode='+safe_journal_mode(sqlite3.sqlite_version_info))
+        conn.execute('PRAGMA synchronous=FULL')
+        conn.execute('PRAGMA foreign_keys=ON')
+        if created:
+            conn.executescript(SCHEMA)
+        return conn
+    except BaseException:
+        conn.close()
+        raise
 
 
 @contextmanager
@@ -143,7 +156,8 @@ def get(conn, key):
 
 
 def approve(conn, key, exact_digest, account, ref):
-    if not account.strip() or not ref.strip():
+    account=account.strip();ref=ref.strip()
+    if not account or not ref:
         raise ValueError('account identity and approval evidence required')
     with transaction(conn):
         row = get(conn,key)
@@ -154,6 +168,7 @@ def approve(conn, key, exact_digest, account, ref):
 
 def reserve(conn, key, exact_digest, account):
     """One claimant; once reserved no automatic reset, even after a crash."""
+    account=account.strip()
     with transaction(conn):
         row = get(conn,key)
         if row['digest'] != exact_digest or row['account'] != account or row['state'] != 'approved':
@@ -165,7 +180,8 @@ def reserve(conn, key, exact_digest, account):
 
 
 def reconcile(conn, key, account, receipt, evidence):
-    if not receipt.strip() or not evidence.strip():
+    account=account.strip();receipt=receipt.strip();evidence=evidence.strip()
+    if not receipt or not evidence:
         raise ValueError('platform receipt and verification reference required')
     with transaction(conn):
         row = get(conn,key)
@@ -174,6 +190,19 @@ def reconcile(conn, key, account, receipt, evidence):
         conn.execute("UPDATE drafts SET state='published',receipt=?,observed_at=? WHERE id=?",(receipt,now(),key))
         # Approval and evidence references are deliberately stored locally only.
         conn.execute('INSERT INTO metrics(id,day,source,observations) VALUES (?,?,?,?)',(key,datetime.now(TZ).date().isoformat(),'receipt',canonical({'evidence':evidence})))
+
+
+def close_undelivered(conn,key,account,evidence):
+    """Manual verified non-delivery only; never automatically requeue."""
+    account=account.strip();evidence=evidence.strip()
+    if not evidence:
+        raise ValueError('non-delivery verification reference required')
+    with transaction(conn):
+        row=get(conn,key)
+        if row['state'] != 'intent' or row['account'] != account:
+            raise ValueError('no matching intent')
+        conn.execute("UPDATE drafts SET state='blocked',observed_at=? WHERE id=?",(now(),key))
+        conn.execute('INSERT INTO metrics(id,day,source,observations) VALUES (?,?,?,?)',(key,datetime.now(TZ).date().isoformat(),'non_delivery',canonical({'evidence':evidence})))
 
 
 def record_metrics(conn, key, day, source, observations):
@@ -210,7 +239,7 @@ def status(conn):
         if row['state'] in ('draft','approved') and datetime.fromisoformat(p['due_at']) <= datetime.now(timezone.utc):
             due.append(row['id'])
     measured = [{'id':r['id'],'day':r['day'],'source':r['source'],'observations':json.loads(r['observations'])}
-                for r in conn.execute("SELECT * FROM metrics WHERE source != 'receipt' ORDER BY day,id,source")]
+                for r in conn.execute("SELECT * FROM metrics WHERE source NOT IN ('receipt','non_delivery') ORDER BY day,id,source")]
     return {'measurements':measured,'states':states,'due_for_review_or_execution':due,'reconcile_required':states['intent'],'platform_earnings_cents':None,'platform_eligibility':'unknown','cash_collected_cents':None,'note':'Drafts/receipts are local records; earnings require independent source evidence.'}
 
 
@@ -236,16 +265,18 @@ def main():
     s=sub.add_parser('approve');s.add_argument('--id',required=True);s.add_argument('--digest',required=True);s.add_argument('--account',required=True);s.add_argument('--ref',required=True)
     s=sub.add_parser('reserve');s.add_argument('--id',required=True);s.add_argument('--digest',required=True);s.add_argument('--account',required=True)
     s=sub.add_parser('reconcile');s.add_argument('--id',required=True);s.add_argument('--account',required=True);s.add_argument('--receipt',required=True);s.add_argument('--evidence',required=True)
+    s=sub.add_parser('close-undelivered');s.add_argument('--id',required=True);s.add_argument('--account',required=True);s.add_argument('--evidence',required=True)
     sub.add_parser('status')
     s=sub.add_parser('record');s.add_argument('--id',required=True);s.add_argument('--day',required=True);s.add_argument('--source',required=True);s.add_argument('--observations',required=True)
     s=sub.add_parser('backup');s.add_argument('--destination',required=True)
-    args=parser.parse_args();c=open_db(args.db)
+    args=parser.parse_args();c=open_db(args.db,create=args.cmd=='seed')
     try:
         if args.cmd=='seed': result={'items':seed(c,args.plan,args.start)}
         elif args.cmd=='show': result=dict(get(c,args.id))
         elif args.cmd=='approve':approve(c,args.id,args.digest,args.account,args.ref);result={'state':'approved'}
         elif args.cmd=='reserve':result=reserve(c,args.id,args.digest,args.account)
         elif args.cmd=='reconcile':reconcile(c,args.id,args.account,args.receipt,args.evidence);result={'state':'published','evidence':'operator-recorded'}
+        elif args.cmd=='close-undelivered':close_undelivered(c,args.id,args.account,args.evidence);result={'state':'blocked','evidence':'operator-recorded'}
         elif args.cmd=='record':record_metrics(c,args.id,args.day,args.source,json.loads(args.observations));result={'state':'recorded'}
         elif args.cmd=='backup':backup(c,args.destination);result={'backup':'verified integrity'}
         else: result=status(c)

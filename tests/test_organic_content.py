@@ -7,7 +7,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from runtime.organic_content import approve, backup, get, open_db, plan_items, reconcile, record_metrics, reserve, safe_journal_mode, seed, status
+from runtime.organic_content import approve, backup, close_undelivered, get, open_db, plan_items, reconcile, record_metrics, reserve, safe_journal_mode, seed, status
 
 
 
@@ -15,7 +15,7 @@ class TestOutbox(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory()
         self.path=Path(self.temp.name)/'outbox.db'
-        self.c=open_db(self.path)
+        self.c=open_db(self.path,create=True)
         self.start='2024-01-01'
         self.plan=Path(self.temp.name)/'test-plan.json'
         self.plan.write_text(json.dumps({'campaign':'ah-organic-pilot-v1','days':[
@@ -102,7 +102,7 @@ class TestOutbox(unittest.TestCase):
             h=get(self.c,key)['digest'];approve(self.c,key,h,'page-A','review')
             reserve(self.c,key,h,'page-A')
         reconcile(self.c,keys[0],'page-A','post-123','evidence')
-        with self.assertRaises(sqlite3.IntegrityError):reconcile(self.c,keys[1],'page-A','post-123','evidence')
+        with self.assertRaises(sqlite3.IntegrityError):reconcile(self.c,keys[1],'page-A ',' post-123 ','evidence')
         self.assertEqual(status(self.c)['reconcile_required'],1)
     def test_observations_not_inferred_or_duplicated(self):
         with self.assertRaises(ValueError):
@@ -118,6 +118,21 @@ class TestOutbox(unittest.TestCase):
             record_metrics(self.c,self.key,'2024-01-01','facebook_professional_dashboard',{'qualified_views':99})
         with self.assertRaises(ValueError):
             record_metrics(self.c,self.key,'2024-01-02','website_analytics',{'cash_collected_cents':100})
+    def test_missing_or_uninitialized_db_not_backed_up(self):
+        missing=Path(self.temp.name)/'misspelled.db';dest=Path(self.temp.name)/'backup.db'
+        run=subprocess.run([sys.executable,'-m','runtime.organic_content','--db',str(missing),'backup','--destination',str(dest)],capture_output=True)
+        self.assertNotEqual(run.returncode,0)
+        self.assertFalse(missing.exists());self.assertFalse(dest.exists())
+        missing.touch(mode=0o600)
+        with self.assertRaises(ValueError):open_db(missing)
+    def test_manual_non_delivery_terminal(self):
+        approve(self.c,self.key,self.h,'page-A','review');reserve(self.c,self.key,self.h,'page-A')
+        with self.assertRaises(ValueError):close_undelivered(self.c,self.key,'page-B','absence-confirmed')
+        with self.assertRaises(ValueError):close_undelivered(self.c,self.key,'page-A','  ')
+        close_undelivered(self.c,self.key,'page-A','verified correct page and no post')
+        self.assertEqual(status(self.c)['states']['blocked'],1)
+        self.assertEqual(status(self.c)['reconcile_required'],0)
+        with self.assertRaises(ValueError):reserve(self.c,self.key,self.h,'page-A')
     def test_utm_scope(self):
         items=list(plan_items(self.plan,self.start))
         self.assertEqual(len(items),21)
