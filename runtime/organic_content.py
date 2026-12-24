@@ -33,6 +33,11 @@ CREATE TABLE IF NOT EXISTS drafts (
   account TEXT, approval_ref TEXT, receipt TEXT, observed_at TEXT,
   UNIQUE(account, receipt)
 );
+CREATE TABLE IF NOT EXISTS scheduled_posts (
+  id TEXT PRIMARY KEY REFERENCES drafts(id), account TEXT NOT NULL,
+  receipt TEXT NOT NULL, evidence TEXT NOT NULL, confirmed_at TEXT NOT NULL,
+  UNIQUE(account,receipt)
+);
 CREATE TABLE IF NOT EXISTS metrics (
   id TEXT NOT NULL REFERENCES drafts(id), day TEXT NOT NULL, source TEXT NOT NULL,
   observations TEXT NOT NULL, PRIMARY KEY(id,day,source)
@@ -88,8 +93,7 @@ def open_db(path, *, create=False):
         conn.execute('PRAGMA journal_mode='+safe_journal_mode(sqlite3.sqlite_version_info))
         conn.execute('PRAGMA synchronous=FULL')
         conn.execute('PRAGMA foreign_keys=ON')
-        if created:
-            conn.executescript(SCHEMA)
+        conn.executescript(SCHEMA)
         return conn
     except BaseException:
         conn.close()
@@ -166,17 +170,34 @@ def approve(conn, key, exact_digest, account, ref):
         conn.execute("UPDATE drafts SET state='approved',account=?,approval_ref=? WHERE id=?",(account,ref,key))
 
 
-def reserve(conn, key, exact_digest, account):
+def reserve(conn, key, exact_digest, account, *, schedule=False):
     """One claimant; once reserved no automatic reset, even after a crash."""
     account=account.strip()
     with transaction(conn):
         row = get(conn,key)
         if row['digest'] != exact_digest or row['account'] != account or row['state'] != 'approved':
             raise ValueError('state, approval, or destination mismatch')
-        if datetime.fromisoformat(json.loads(row['payload'])['due_at']) > datetime.now(timezone.utc):
+        future=datetime.fromisoformat(json.loads(row['payload'])['due_at']) > datetime.now(timezone.utc)
+        if future and not schedule:
             raise ValueError('post not due yet')
+        if schedule and not future:
+            raise ValueError('scheduling requires future approved slot')
         conn.execute("UPDATE drafts SET state='intent' WHERE id=?",(key,))
         return json.loads(row['payload'])
+
+
+def confirm_schedule(conn,key,account,receipt,evidence):
+    account=account.strip();receipt=receipt.strip();evidence=evidence.strip()
+    if not receipt or not evidence:
+        raise ValueError('scheduled post receipt and verification reference required')
+    with transaction(conn):
+        row=get(conn,key)
+        if row['state']!='intent' or row['account']!=account:
+            raise ValueError('no matching intent')
+        prior=conn.execute('SELECT id FROM drafts WHERE account=? AND receipt=?',(account,receipt)).fetchone()
+        if prior and prior['id']!=key:
+            raise ValueError('receipt already used')
+        conn.execute('INSERT INTO scheduled_posts(id,account,receipt,evidence,confirmed_at) VALUES (?,?,?,?,?)',(key,account,receipt,evidence,now()))
 
 
 def reconcile(conn, key, account, receipt, evidence):
@@ -187,6 +208,9 @@ def reconcile(conn, key, account, receipt, evidence):
         row = get(conn,key)
         if row['state'] != 'intent' or row['account'] != account:
             raise ValueError('no matching intent')
+        scheduled=conn.execute('SELECT id FROM scheduled_posts WHERE account=? AND receipt=?',(account,receipt)).fetchone()
+        if scheduled and scheduled['id']!=key:
+            raise ValueError('receipt belongs to a different scheduled post')
         conn.execute("UPDATE drafts SET state='published',receipt=?,observed_at=? WHERE id=?",(receipt,now(),key))
         # Approval and evidence references are deliberately stored locally only.
         conn.execute('INSERT INTO metrics(id,day,source,observations) VALUES (?,?,?,?)',(key,datetime.now(TZ).date().isoformat(),'receipt',canonical({'evidence':evidence})))
@@ -240,7 +264,8 @@ def status(conn):
             due.append(row['id'])
     measured = [{'id':r['id'],'day':r['day'],'source':r['source'],'observations':json.loads(r['observations'])}
                 for r in conn.execute("SELECT * FROM metrics WHERE source NOT IN ('receipt','non_delivery') ORDER BY day,id,source")]
-    return {'measurements':measured,'states':states,'due_for_review_or_execution':due,'reconcile_required':states['intent'],'platform_earnings_cents':None,'platform_eligibility':'unknown','cash_collected_cents':None,'note':'Drafts/receipts are local records; earnings require independent source evidence.'}
+    scheduled = conn.execute("SELECT count(*) FROM scheduled_posts s JOIN drafts d ON s.id=d.id WHERE d.state='intent'").fetchone()[0]
+    return {'measurements':measured,'states':states,'scheduled_confirmed':scheduled,'due_for_review_or_execution':due,'reconcile_required':states['intent']-scheduled,'platform_earnings_cents':None,'platform_eligibility':'unknown','cash_collected_cents':None,'note':'Drafts/receipts are local records; earnings require independent source evidence.'}
 
 
 def backup(conn,path):
@@ -263,7 +288,8 @@ def main():
     s=sub.add_parser('seed');s.add_argument('--plan',required=True);s.add_argument('--start',required=True)
     s=sub.add_parser('show');s.add_argument('--id',required=True)
     s=sub.add_parser('approve');s.add_argument('--id',required=True);s.add_argument('--digest',required=True);s.add_argument('--account',required=True);s.add_argument('--ref',required=True)
-    s=sub.add_parser('reserve');s.add_argument('--id',required=True);s.add_argument('--digest',required=True);s.add_argument('--account',required=True)
+    s=sub.add_parser('reserve');s.add_argument('--id',required=True);s.add_argument('--digest',required=True);s.add_argument('--account',required=True);s.add_argument('--schedule',action='store_true')
+    s=sub.add_parser('confirm-schedule');s.add_argument('--id',required=True);s.add_argument('--account',required=True);s.add_argument('--receipt',required=True);s.add_argument('--evidence',required=True)
     s=sub.add_parser('reconcile');s.add_argument('--id',required=True);s.add_argument('--account',required=True);s.add_argument('--receipt',required=True);s.add_argument('--evidence',required=True)
     s=sub.add_parser('close-undelivered');s.add_argument('--id',required=True);s.add_argument('--account',required=True);s.add_argument('--evidence',required=True)
     sub.add_parser('status')
@@ -274,7 +300,8 @@ def main():
         if args.cmd=='seed': result={'items':seed(c,args.plan,args.start)}
         elif args.cmd=='show': result=dict(get(c,args.id))
         elif args.cmd=='approve':approve(c,args.id,args.digest,args.account,args.ref);result={'state':'approved'}
-        elif args.cmd=='reserve':result=reserve(c,args.id,args.digest,args.account)
+        elif args.cmd=='reserve':result=reserve(c,args.id,args.digest,args.account,schedule=args.schedule)
+        elif args.cmd=='confirm-schedule':confirm_schedule(c,args.id,args.account,args.receipt,args.evidence);result={'state':'scheduled','evidence':'operator-recorded'}
         elif args.cmd=='reconcile':reconcile(c,args.id,args.account,args.receipt,args.evidence);result={'state':'published','evidence':'operator-recorded'}
         elif args.cmd=='close-undelivered':close_undelivered(c,args.id,args.account,args.evidence);result={'state':'blocked','evidence':'operator-recorded'}
         elif args.cmd=='record':record_metrics(c,args.id,args.day,args.source,json.loads(args.observations));result={'state':'recorded'}

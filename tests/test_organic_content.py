@@ -7,7 +7,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from runtime.organic_content import approve, backup, close_undelivered, get, open_db, plan_items, reconcile, record_metrics, reserve, safe_journal_mode, seed, status
+from runtime.organic_content import approve, backup, close_undelivered, confirm_schedule, get, open_db, plan_items, reconcile, record_metrics, reserve, safe_journal_mode, seed, status
 
 
 
@@ -133,6 +133,20 @@ class TestOutbox(unittest.TestCase):
         self.assertEqual(status(self.c)['states']['blocked'],1)
         self.assertEqual(status(self.c)['reconcile_required'],0)
         with self.assertRaises(ValueError):reserve(self.c,self.key,self.h,'page-A')
+    def test_schedule_receipt_not_published_earnings(self):
+        seed(self.c,self.plan,'2099-12-01')
+        key=next(iter(plan_items(self.plan,'2099-12-01')))['id']
+        h=get(self.c,key)['digest'];approve(self.c,key,h,'page-A','review')
+        reserve(self.c,key,h,'page-A',schedule=True)
+        self.assertEqual(status(self.c)['reconcile_required'],1)
+        confirm_schedule(self.c,key,'page-A','scheduled-123','planner verified')
+        self.assertEqual(status(self.c)['scheduled_confirmed'],1)
+        self.assertEqual(status(self.c)['states']['published'],0)
+        self.assertEqual(status(self.c)['reconcile_required'],0)
+        with self.assertRaises(ValueError):reserve(self.c,key,h,'page-A',schedule=True)
+        reconcile(self.c,key,'page-A','scheduled-123','published planner verified')
+        self.assertEqual(status(self.c)['scheduled_confirmed'],0)
+        self.assertEqual(status(self.c)['states']['published'],1)
     def test_utm_scope(self):
         items=list(plan_items(self.plan,self.start))
         self.assertEqual(len(items),21)
