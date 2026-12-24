@@ -1,0 +1,33 @@
+# Organic content revenue pilot
+
+Use the existing Content Factory for editorial input and ProfitEngine Daily Ops / daily revenue report for channel and revenue health. This is a zero-spend, local-first, review-only outbox for seven days of three distinct text posts (humor, useful tip, offer); not a new publisher, paid ad engine, or guarantee of revenue. The private campaign JSON is intentionally not committed to the public repository. Do not commit the private SQLite database, approval references, order data, or customer information.
+
+## Setup and recovery
+
+```sh
+python -m runtime.organic_content --db /path/to/private/organic.db seed --plan /path/to/private/plan.json --start YYYY-MM-DD
+python -m runtime.organic_content --db /path/to/private/organic.db status
+python -m runtime.organic_content --db /path/to/private/organic.db show --id POST_ID
+python -m runtime.organic_content --db /path/to/private/organic.db backup --destination /path/to/private/backup-new.db
+```
+
+Use the same start date on every restart; reseeding is transactional and idempotent. Every scheduled slot has a stable ID and content digest, and the offer links carry first-party attribution tags. The pending queue survives process termination. Have the owner approve exact copy, the Facebook Page identity, and applicable scope; record the digest, account and approval reference via `approve`. The `reserve` command creates a durable intent **before** any authorized external submission. Reconcile that intent using actual platform post ID and verification evidence (operator-entered; the tool does not authenticate external evidence). Do not retry an unresolved intent automatically, even after restart. Wrong account or digest, future posts, duplicate receipts and changed campaign contents fail closed. Unpublished or unsuccessful intents remain visible for manual resolution. Do not run the legacy social retry path for this campaign.
+
+```sh
+python -m runtime.organic_content --db /path/to/private/organic.db record --id POST_ID --day YYYY-MM-DD --source facebook_professional_dashboard --observations '{"qualified_views":123}'
+```
+
+Numbers in the example are synthetic. Only record independently observed measurements. Facebook qualified views, estimated earnings, website clicks/leads, and reconciled orders/cash/cost are distinct measures; missing values remain unknown. No automatic sum across overlapping payment channels. This CLI is not connected to Meta or a payment provider. Actual eligibility, approved page credentials, a real receipt and an end-to-end sale must be verified before claiming live operation.
+
+Use Meta's Professional Dashboard / Business Suite Monetization and Content tabs to verify enrollment, account identity, delivered content, and qualified earnings. See [original creator requirements](https://about.fb.com/news/2026/03/rewarding-original-creators-on-facebook/) and [content monetization](https://about.fb.com/news/2026/03/creator-fast-track-grow-your-audience-earn-money-on-facebook/). Do not repost other creators' memes, spam, or use unlicensed assets. Do not turn on paid promotion.
+
+## Failover acceptance
+
+Run the targeted tests `npm run test:organic-content`. These simulate concurrent workers, forced process termination after reservation, backup restore, replay, duplicate receipt, stale approval, future due time, and measurement deduplication. A single-host SQLite WAL database has durable committed state on that host; backup integrity does not guarantee zero-loss cross-host replication. A stale backup may omit a prior intent; **never activate publishing from backup until the primary is fenced and external platform receipts have been reconciled after the backup's cutoff**. Use a verified second host and shared synchronous transaction authority before automatic cross-host failover. Keep manual content preparation, existing direct sales/dispatch channels and read-only daily checks available during a social outage. No guarantees of ad views, sales, or cash payout intervals.
+
+## Daily operations
+
+1. Check platform eligibility, existing distribution readiness and actual published receipts; missing/unconfirmed is not successful.
+2. Review due drafts; do not mass-replay expired posts. Select useful approved copy for the verified account only, queue new originals when the initial seven-day experiment ends.
+3. Measure verified leads, fulfilled paid orders, actual platform-earned amounts and collected contribution profit separately. Use existing ProfitEngine report for non-content channels. Maintain separate source status. Never report unobserved income as zero or estimate it from views.
+4. If any channel fails, preserve unsent drafts, route customers through the already-live owned website and approved direct work channels, reconcile ambiguous receipts, then resume. Pause only affected publication lanes. No new bills or live trades.
