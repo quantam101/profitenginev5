@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
@@ -51,12 +52,31 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def safe_journal_mode(version):
+    # WAL-reset bug fixed since 3.51.3 and specific earlier backports.
+    # Conservative rollback journaling on other SQLite versions keeps the
+    # tiny pilot workload safe without requiring new packages.
+    return 'WAL' if version >= (3,51,3) or version in ((3,44,6),(3,50,7)) else 'DELETE'
+
+
+def _private_file(path):
+    # O_EXCL protects existing backup destinations and mode 0600 prevents
+    # accidental exposure to other local users.
+    fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+    os.close(fd)
+
+
 def open_db(path):
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        _private_file(path)
+    except FileExistsError:
+        if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077:
+            raise ValueError('database must be a private, regular file')
     conn = sqlite3.connect(path, isolation_level=None, timeout=15)
     conn.row_factory = sqlite3.Row
-    conn.execute('PRAGMA journal_mode=WAL')
+    conn.execute('PRAGMA journal_mode='+safe_journal_mode(sqlite3.sqlite_version_info))
     conn.execute('PRAGMA synchronous=FULL')
     conn.execute('PRAGMA foreign_keys=ON')
     conn.executescript(SCHEMA)
@@ -153,7 +173,7 @@ def reconcile(conn, key, account, receipt, evidence):
             raise ValueError('no matching intent')
         conn.execute("UPDATE drafts SET state='published',receipt=?,observed_at=? WHERE id=?",(receipt,now(),key))
         # Approval and evidence references are deliberately stored locally only.
-        conn.execute('INSERT INTO metrics(id,day,source,observations) VALUES (?,?,?,?)',(key,date.today().isoformat(),'receipt',canonical({'evidence':evidence})))
+        conn.execute('INSERT INTO metrics(id,day,source,observations) VALUES (?,?,?,?)',(key,datetime.now(TZ).date().isoformat(),'receipt',canonical({'evidence':evidence})))
 
 
 def record_metrics(conn, key, day, source, observations):
@@ -196,9 +216,11 @@ def status(conn):
 
 def backup(conn,path):
     dest=Path(path)
-    if dest.exists():
-        raise ValueError('backup destination must not already exist')
-    dest.parent.mkdir(parents=True,exist_ok=True)
+    dest.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+    try:
+        _private_file(dest)
+    except FileExistsError as exc:
+        raise ValueError('backup destination must not already exist') from exc
     with sqlite3.connect(dest) as target:
         conn.backup(target)
         if target.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':

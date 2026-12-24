@@ -7,7 +7,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from runtime.organic_content import approve, backup, get, open_db, plan_items, reconcile, record_metrics, reserve, seed, status
+from runtime.organic_content import approve, backup, get, open_db, plan_items, reconcile, record_metrics, reserve, safe_journal_mode, seed, status
 
 
 
@@ -26,6 +26,14 @@ class TestOutbox(unittest.TestCase):
         self.h=get(self.c,self.key)['digest']
     def tearDown(self):
         self.c.close();self.temp.cleanup()
+    def test_sqlite_safe_journal_and_permissions(self):
+        self.assertEqual(safe_journal_mode((3,51,2)),'DELETE')
+        self.assertEqual(safe_journal_mode((3,51,3)),'WAL')
+        self.assertEqual(safe_journal_mode((3,50,7)),'WAL')
+        self.assertEqual(self.path.stat().st_mode & 0o777,0o600)
+        self.path.chmod(0o644)
+        with self.assertRaises(ValueError):open_db(self.path)
+        self.path.chmod(0o600)
     def test_seed_duplicate_replay(self):
         for _ in range(20): seed(self.c,self.plan,self.start)
         self.assertEqual(status(self.c)['states']['draft'],21)
