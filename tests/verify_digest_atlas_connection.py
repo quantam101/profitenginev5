@@ -1,0 +1,65 @@
+"""Authorized synthetic-only proof on the existing Already Here Atlas cluster.
+
+Never query business collections. Never print a credential, URI, database
+exception message, customer record, production receipt, or provider response.
+Use the existing repository secret only on the trusted internal PR branch.
+"""
+from concurrent.futures import ThreadPoolExecutor
+import os
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from runtime.agent_impls.digest_mongo_ledger import MongoDigestLedger
+
+HOST = "profitenginev5.4ccsjgp.mongodb.net"
+def main():
+    uri = os.environ.get("ATLAS_PROOF_URI", "")
+    try:
+        parsed = urlsplit(uri)
+        if parsed.scheme != "mongodb+srv" or parsed.hostname != HOST:
+            print("BLOCKED: existing secret does not identify the verified cluster.")
+            return 1
+    except Exception:
+        print("BLOCKED: invalid existing cluster configuration.")
+        return 1
+    db = "ah_digest_proof_" + uuid4().hex
+    identity = "proof_" + uuid4().hex
+    day, digest_hash = "2000-01-01", "b" * 64
+    receipt = {"status":"confirmed","channel":"telegram","receipt":"synthetic-atlas-proof"}
+    initialized = False
+    try:
+        with MongoDigestLedger(uri,db,identity) as store:
+            store.initialize(day)
+            initialized = True
+        def attempt(_):
+            with MongoDigestLedger(uri,db,identity) as store:
+                return store.claim(day,digest_hash)[0]
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            tokens = [token for token in pool.map(attempt,range(20)) if token]
+        if len(tokens) != 1:
+            raise RuntimeError("not exactly one durable claim")
+        with MongoDigestLedger(uri,db,identity) as restarted:
+            if restarted.claim(day,digest_hash)[0] is not None:
+                raise RuntimeError("reservation lost across restart")
+            restarted.complete(day,tokens[0],receipt)
+        with MongoDigestLedger(uri,db,identity) as reader:
+            if reader.claim(day,digest_hash) != (None,{**receipt,"replayed":True}):
+                raise RuntimeError("receipt not preserved")
+        print("PASS: exact existing Atlas cluster, TLS, majority journal acknowledgement, 20 contenders, one reservation, receipt retained on reconnect. No provider called.")
+    except Exception as exc:
+        print("BLOCKED: Atlas proof did not pass (" + type(exc).__name__ + ").")
+        return 1
+    finally:
+        if initialized:
+            try:
+                with MongoDigestLedger(uri,db,identity) as cleaner:
+                    # Only the newly generated private synthetic database, never production.
+                    cleaner.client[db].command({"dropDatabase":1,"writeConcern":{"w":"majority","j":True,"wtimeout":8000}})
+                    print("Synthetic proof database removed.")
+            except Exception as exc:
+                print("BLOCKED: isolated proof cleanup not verified (" + type(exc).__name__ + ").")
+                return 1
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())

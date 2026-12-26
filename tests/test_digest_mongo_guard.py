@@ -42,7 +42,7 @@ class MongoGuard(unittest.TestCase):
         with patch("runtime.agent_impls.digest_mongo_ledger.MongoClient") as cli:
             client=cli.return_value
             client.admin.command.return_value={"setName":"rs"}
-            s=MongoDigestLedger("synthetic","synthetic","synthetic_identity_1")
+            s=MongoDigestLedger("mongodb+srv://example.invalid","synthetic","synthetic_identity_1")
             coll=s.collection
             kwargs=client.__getitem__.return_value.__getitem__.return_value.with_options.call_args.kwargs
             self.assertEqual(kwargs["write_concern"].document["w"],"majority")
@@ -61,11 +61,20 @@ class MongoGuard(unittest.TestCase):
             s.complete("2026-12-25",token,{"status":"confirmed","channel":"telegram","receipt":"mock"})
             self.assertEqual(coll.update_one.call_args.args[0]["days.2026-12-25.claim_token"],token)
             self.assertFalse(coll.update_one.call_args.kwargs["upsert"])
+    def test_remote_tls_required(self):
+        for uri in ("mongodb://example.invalid:27017", "mongodb+srv://example.invalid/?tls=false",
+                    "mongodb+srv://example.invalid/?tlsAllowInvalidCertificates=true",
+                    "mongodb+srv://example.invalid/?tlsAllowInvalidHostnames=true"):
+            with patch("runtime.agent_impls.digest_mongo_ledger.MongoClient") as cli:
+                with self.assertRaises(ValueError):
+                    MongoDigestLedger(uri,"synthetic","synthetic_identity_1")
+                cli.assert_not_called()
+
     def test_standalone_rejected(self):
         with patch("runtime.agent_impls.digest_mongo_ledger.MongoClient") as cli:
             cli.return_value.admin.command.return_value={"ok":1}
             with self.assertRaises(ValueError):
-                MongoDigestLedger("synthetic","synthetic","synthetic_identity_1")
+                MongoDigestLedger("mongodb+srv://example.invalid","synthetic","synthetic_identity_1")
             cli.return_value.close.assert_called_once()
 
 if __name__=="__main__":

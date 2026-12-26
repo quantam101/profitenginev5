@@ -7,6 +7,7 @@ on:
       - 'tests/test_digest_mongo_store.py'
       - 'tests/test_digest_mongo_guard.py'
       - 'tests/verify_digest_replica_failover.py'
+      - 'tests/verify_digest_atlas_connection.py'
       - 'requirements.txt'
       - '.github/workflows/digest-replica-verification.yml'
 permissions:
@@ -55,3 +56,22 @@ jobs:
       - name: Clean up only isolated fixture containers
         if: always()
         run: docker rm -f ah-digest-27081 ah-digest-27082 ah-digest-27083 || true
+  existing-atlas-proof:
+    # This internal PR is the only source allowed to use the existing repository
+    # database secret. No forks or other branches; no business-data reads.
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'fix/verified-digest-reporting-20261226'
+    needs: isolated-replica-set
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install exact Mongo driver
+        run: pip install pymongo==4.18.3
+      - name: Verify actual existing Atlas storage using synthetic records only
+        env:
+          ATLAS_PROOF_URI: ${{ secrets.MONGO_URL }}
+          PYTHONPATH: .
+        run: python tests/verify_digest_atlas_connection.py

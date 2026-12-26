@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from datetime import date
 from uuid import uuid4
+from urllib.parse import urlsplit, parse_qsl
 
 from pymongo import MongoClient, ReadPreference
 from pymongo.read_concern import ReadConcern
@@ -26,7 +27,23 @@ class MongoDigestLedger:
         if not uri or not VALID_DB.fullmatch(db) or not VALID_ID.fullmatch(ledger_id):
             raise ValueError("missing or invalid digest ledger configuration")
         self.id = ledger_id
-        self.client = MongoClient(uri, serverSelectionTimeoutMS=6000,
+        # For remote storage TLS certificate and hostname checks are mandatory.
+        parsed = urlsplit(uri)
+        loopback = (parsed.scheme == "mongodb" and parsed.netloc and
+                    all(re.fullmatch(r"127\.0\.0\.1:[0-9]+", part)
+                        for part in parsed.netloc.split(",")))
+        if not loopback and parsed.scheme != "mongodb+srv":
+            raise ValueError("remote ledger requires a TLS SRV URI")
+        prohibited = {"tlsinsecure", "tlsallowinvalidcertificates",
+                      "tlsallowinvalidhostnames"}
+        for key, val in parse_qsl(parsed.query):
+            if key.lower() in prohibited and val.lower() != "false":
+                raise ValueError("insecure ledger TLS option")
+            if not loopback and key.lower() in ("tls", "ssl") and val.lower() != "true":
+                raise ValueError("remote ledger cannot disable TLS")
+        tls_options = {} if loopback else {"tls": True, "tlsAllowInvalidCertificates": False,
+                                           "tlsAllowInvalidHostnames": False}
+        self.client = MongoClient(uri, **tls_options, serverSelectionTimeoutMS=6000,
                                   connectTimeoutMS=6000, socketTimeoutMS=12000,
                                   retryWrites=False, retryReads=False)
         self.collection = self.client[db][COLLECTION].with_options(
