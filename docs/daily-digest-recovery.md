@@ -2,7 +2,7 @@
 
 The daily digest now distinguishes a complete observed Stripe gross charge
 total from unavailable or incomplete data. It reports approval decision-feed
-records, not authoritative pending approvals. Missing agent, correction and
+records (at most the latest 50), not authoritative pending approvals. The scheduled and runtime REVENUE_TRACK_STRIPE opt-outs both suppress Stripe access; the authenticated request can only disable, never override a runtime opt-out. Missing agent, correction and
 proof-of-work observations stay unavailable. A Telegram message is confirmed
 only when a successful response includes the correct configured numeric chat
 ID and message ID. SMTP confirmation is server acceptance, not inbox receipt.
@@ -17,7 +17,7 @@ verifying its authorized recipient. No new credentials or destinations required.
 
 ## Deployment gate (not an automatic migration)
 - Verify the existing host, monthly charges and persistent mount. Do not use
-  ephemeral Render free storage for this ledger; no new purchase.
+  ephemeral Render free storage for this ledger; no new purchase. Verify DELETE journal mode and EXTRA synchronous mode on actual storage that honors fsync; reject other journal modes.
 - Disable/fence older senders and inspect the prior delivery record before
   activation. Confirm the UTC day boundary and reconcile today's prior intent.
 - Choose a private absolute ledger path on the verified mount. For a *new*

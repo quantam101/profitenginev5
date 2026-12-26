@@ -2,6 +2,8 @@ import json
 import os
 import pathlib
 import subprocess
+import sqlite3
+from contextlib import closing
 import tempfile
 import threading
 import unittest
@@ -40,6 +42,46 @@ class Observations(unittest.TestCase):
         with patch.object(d,'_get_json',return_value=[]):
             self.assertEqual(d.collect_approvals()['status'],'observed_decision_feed')
             self.assertEqual(d.collect_agent_runs(Y)['completed'],0)
+    def test_stripe_opt_out_both_scopes(self):
+        with patch.object(d,'STRIPE_KEY','synthetic'), patch.object(d,'_stripe_get') as get:
+            for flag in ('0','false',' NO ','off'):
+                with patch.dict(os.environ,{'REVENUE_TRACK_STRIPE':flag}):
+                    self.assertEqual(d.collect_revenue(Y,NOW,disable_stripe=False)['source'],'disabled')
+            with patch.dict(os.environ,{'REVENUE_TRACK_STRIPE':'1'}):
+                self.assertEqual(d.collect_revenue(Y,NOW,disable_stripe=True)['source'],'disabled')
+            get.assert_not_called()
+            self.assertIn('Stripe reporting disabled',d.build_message('day',{'source':'disabled'},{},{},{},{}))
+    def test_backend_decisions_actual_shapes_and_bounded_page(self):
+        rows=[{'id':str(i),'approval_id':'a','decision':'approve' if i%2 else 'veto','at':Y.isoformat()} for i in range(50)]
+        for page in (rows[:2],rows):
+            with patch.object(d,'_get_json',return_value=page):
+                result=d.collect_approvals()
+                self.assertEqual(result['total'],len(page))
+                self.assertEqual(result['approved'],len(page)//2)
+                self.assertEqual(result['vetoed'],len(page)//2)
+                self.assertIsNone(result['pending'])
+                self.assertEqual(result['bounded'],len(page)==50)
+                msg=d.build_message('day',{},result,{},{},{})
+                self.assertIn('Pending queue not measured',msg)
+                if len(page)==50:self.assertIn('latest 50',msg)
+        for malformed in ([{'state':'open'}],rows+rows[:1],rows[:1]*2):
+            with patch.object(d,'_get_json',return_value=malformed):
+                self.assertEqual(d.collect_approvals()['status'],'unavailable')
+    def test_actual_correction_writer(self):
+        from runtime.lifelong_catch_correct import LifelongCatchCorrect
+        with tempfile.TemporaryDirectory() as td:
+            path=pathlib.Path(td)/'corrections.jsonl'
+            writer=LifelongCatchCorrect(str(path))
+            with patch('runtime.lifelong_catch_correct.time.time',return_value=Y.timestamp()+1):
+                writer.record('test','issue','fix')
+            with patch('runtime.lifelong_catch_correct.time.time',return_value=NOW.timestamp()):
+                writer.record('test','issue','fix')
+            with path.open('a') as out:
+                out.write(json.dumps({'at':Y.isoformat()})+'\n')
+            with patch.object(d,'CORRECTIONS_PATH',str(path)):
+                self.assertEqual(d.collect_catch_correct(Y),{'status':'observed','count':2})
+                with path.open('a') as out:out.write('{"timestamp":true}\n')
+                self.assertEqual(d.collect_catch_correct(Y)['status'],'unavailable')
     def test_telegram_wrong_destination(self):
         with patch.object(d,'TELEGRAM_TOKEN','synthetic'),patch.object(d,'TELEGRAM_CHAT_ID','123'),patch.object(d,'_post_json',return_value=(200,{'ok':True,'result':{'message_id':1,'chat':{'id':999}}})):
             self.assertEqual(d.send_telegram('synthetic')['status'],'unconfirmed')
@@ -63,6 +105,15 @@ class DurableClaim(unittest.TestCase):
         self.env.start();self.addCleanup(self.env.stop)
         for name,val in [('_utc_day_range',(Y,NOW)),('collect_revenue',{'source':'unavailable','gross_usd':None}),('collect_approvals',{'status':'unavailable'}),('collect_agent_runs',{'status':'unavailable'}),('collect_catch_correct',{'status':'unavailable'}),('collect_proof_of_work',{'status':'unavailable'})]:
             p=patch.object(d,name,return_value=val);p.start();self.addCleanup(p.stop)
+    def test_delete_extra_verified_and_unexpected_mode_fails_closed(self):
+        with closing(d._connect_ledger(self.path)) as conn:
+            self.assertEqual(conn.execute("PRAGMA synchronous").fetchone(),(3,))
+            self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone(),("delete",))
+        with closing(sqlite3.connect(self.path)) as conn:
+            self.assertEqual(conn.execute("PRAGMA journal_mode=WAL").fetchone(),("wal",))
+        with patch.object(d,'send_telegram') as tg:
+            self.assertEqual(d.run_digest()['status'],'unavailable')
+            tg.assert_not_called()
     def test_concurrent_same_key(self):
         with patch.object(d,'send_telegram',return_value={'status':'confirmed','channel':'telegram','receipt':'1'}) as tr,patch.object(d,'send_email') as em:
             with ThreadPoolExecutor(max_workers=8) as pool:
@@ -131,6 +182,10 @@ class APIContract(unittest.TestCase):
                 r=client.post("/digest/run",headers={"Authorization":"Bearer synthetic-only"})
                 self.assertEqual(r.status_code,503)
                 self.assertEqual(r.json()["detail"]["status"],"unconfirmed")
+                run.assert_called_once_with(disable_stripe=False)
+                run.reset_mock()
+                self.assertEqual(client.post("/digest/run",headers={"Authorization":"Bearer synthetic-only","X-Digest-Disable-Stripe":"1"}).status_code,503)
+                run.assert_called_once_with(disable_stripe=True)
             with patch.object(d,"run_digest",return_value={"status":"confirmed","channel":"telegram"}):
                 self.assertEqual(client.post("/digest/run",headers={"Authorization":"Bearer synthetic-only"}).status_code,503)
             with patch.object(d,"run_digest",return_value={"status":"confirmed","channel":"telegram","receipt":"1"}):
@@ -148,10 +203,11 @@ class Workflow(unittest.TestCase):
         for code,body,expected in cases:
             with self.subTest(code=code,body=body),tempfile.TemporaryDirectory() as td:
                 p=pathlib.Path(td)/'curl'
-                p.write_text('#!/bin/sh\nwhile [ "$#" -gt 0 ]; do if [ "$1" = "-o" ]; then shift; printf "%s" "$MOCK_BODY" > "$1"; fi; shift; done\nprintf "%s" "$MOCK_CODE"\n')
+                p.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$MOCK_ARGS"\nwhile [ "$#" -gt 0 ]; do if [ "$1" = "-o" ]; then shift; printf "%s" "$MOCK_BODY" > "$1"; fi; shift; done\nprintf "%s" "$MOCK_CODE"\n')
                 p.chmod(0o700)
-                env={**os.environ,'PATH':td+':'+os.environ['PATH'],'RUNTIME_BASE':'https://example.invalid','PROFITENGINE_WEBHOOK_TOKEN':'synthetic','MOCK_CODE':code,'MOCK_BODY':body}
+                env={**os.environ,'PATH':td+':'+os.environ['PATH'],'RUNTIME_BASE':'https://example.invalid','PROFITENGINE_WEBHOOK_TOKEN':'synthetic','MOCK_CODE':code,'MOCK_BODY':body,'MOCK_ARGS':str(pathlib.Path(td)/'args'),'REVENUE_TRACK_STRIPE':' OFF '}
                 result=subprocess.run(['bash','-c',block],env=env,capture_output=True,text=True)
                 self.assertEqual(result.returncode,expected,result.stdout+result.stderr)
+                self.assertIn("X-Digest-Disable-Stripe: 1",(pathlib.Path(td)/"args").read_text().splitlines())
 
 if __name__=='__main__':unittest.main()

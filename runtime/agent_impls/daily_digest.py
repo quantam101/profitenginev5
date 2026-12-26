@@ -77,7 +77,13 @@ def _utc_day_range() -> tuple[datetime, datetime]:
     return today - timedelta(days=1), today
 
 
-def collect_revenue(yesterday: datetime, today: datetime) -> dict:
+def stripe_reporting_disabled() -> bool:
+    return os.getenv("REVENUE_TRACK_STRIPE", "1").strip().lower() in {"0", "false", "no", "off"}
+
+
+def collect_revenue(yesterday: datetime, today: datetime, *, disable_stripe: bool = False) -> dict:
+    if disable_stripe or stripe_reporting_disabled():
+        return {"source": "disabled", "gross_usd": None, "txn_count": None}
     if not STRIPE_KEY:
         return {"source": "not_configured", "gross_usd": None, "txn_count": None}
     unavailable = {"source": "unavailable", "gross_usd": None, "txn_count": None}
@@ -109,13 +115,37 @@ def collect_revenue(yesterday: datetime, today: datetime) -> dict:
     return unavailable
 
 
+def _timestamp(value: Any) -> datetime:
+    if type(value) in (int, float):
+        return datetime.fromtimestamp(value, timezone.utc)
+    if isinstance(value, str):
+        ts = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if ts.tzinfo is not None:
+            return ts
+    raise ValueError("invalid timestamp")
+
+
 def collect_approvals() -> dict:
     rows = _get_json(f"{BACKEND_URL}/api/approvals")
-    if not isinstance(rows, list) or len(rows) >= 50 or any(not isinstance(r, dict) or not isinstance(r.get("state"), str) for r in rows):
-        return {"status": "unavailable", "total": None, "pending": None, "high_risk": None}
-    pending = [r for r in rows if r["state"] == "open"]
-    return {"status": "observed_decision_feed", "total": len(rows), "pending": len(pending),
-            "high_risk": sum(r.get("risk") in ("high", "critical") for r in pending)}
+    unavailable = {"status": "unavailable", "total": None, "pending": None}
+    if not isinstance(rows, list) or len(rows) > 50:
+        return unavailable
+    try:
+        seen = set()
+        for r in rows:
+            if (not isinstance(r, dict) or not isinstance(r.get("id"), str)
+                or not r["id"] or r["id"] in seen or not isinstance(r.get("approval_id"), str)
+                or not r["approval_id"] or r.get("decision") not in ("approve", "veto")
+                or not isinstance(r.get("at"), str)):
+                return unavailable
+            _timestamp(r["at"])
+            seen.add(r["id"])
+    except (ValueError, TypeError, OverflowError, OSError):
+        return unavailable
+    return {"status": "observed_decision_feed", "total": len(rows), "pending": None,
+            "approved": sum(r["decision"] == "approve" for r in rows),
+            "vetoed": sum(r["decision"] == "veto" for r in rows),
+            "bounded": len(rows) == 50}
 
 
 def collect_agent_runs(yesterday: datetime) -> dict:
@@ -146,11 +176,9 @@ def collect_catch_correct(yesterday: datetime) -> dict:
             if not line.strip():
                 continue
             rec = json.loads(line)
-            ts = datetime.fromisoformat((rec.get("timestamp") or rec.get("at") or "").replace("Z", "+00:00"))
-            if ts.tzinfo is None:
-                raise ValueError
+            ts = _timestamp(rec["timestamp"] if "timestamp" in rec else rec.get("at"))
             count += yesterday <= ts < end
-    except (OSError, ValueError, TypeError, AttributeError):
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError, KeyError):
         return {"status": "unavailable", "count": None}
     return {"status": "observed", "count": count}
 
@@ -165,8 +193,8 @@ def collect_proof_of_work() -> dict:
 
 def build_message(date_label: str, revenue: dict, approvals: dict, runs: dict, cnc: dict, pow_: dict) -> str:
     rev = revenue.get("gross_usd")
-    revenue_text = f"Stripe gross successful charges: ${rev:,.2f} ({revenue['txn_count']} charges); not net profit" if rev is not None else "Revenue unavailable / not configured"
-    approval_text = f"Approval decision feed: {approvals['total']} rows; {approvals['pending']} open-state records. Not the authoritative pending queue." if approvals.get("status") == "observed_decision_feed" else "Approvals unavailable; check authoritative queue"
+    revenue_text = f"Stripe gross successful charges: ${rev:,.2f} ({revenue['txn_count']} charges); not net profit" if rev is not None else ("Stripe reporting disabled" if revenue.get("source") == "disabled" else "Revenue unavailable / not configured")
+    approval_text = f"Approval decision feed: {'latest ' if approvals['bounded'] else ''}{approvals['total']} records; {approvals['approved']} approve / {approvals['vetoed']} veto. Pending queue not measured." if approvals.get("status") == "observed_decision_feed" else "Approvals unavailable; check authoritative queue"
     run_text = f"{runs['completed']} completed / {runs['errored']} errored" if runs.get("status") == "observed" else "Agent runs unavailable or incomplete"
     correction_text = f"{cnc['count']} findings" if cnc.get("status") == "observed" else "Corrections log unavailable"
     health_text = f"Backend-reported PoW {pow_['score']:.2f}; uptime {pow_['uptime_pct']:.2f}%" if pow_.get("status") == "observed" else "System health data unavailable"
@@ -222,6 +250,16 @@ def print_chat_id() -> None:
     print("Chat ID:", (msg.get("chat") or {}).get("id"))
 
 
+def _configure_ledger_durability(conn: sqlite3.Connection) -> None:
+    # EXTRA syncs the directory after rollback-journal deletion in DELETE mode.
+    # Refuse unexpected modes rather than silently switching a live database.
+    if conn.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+        raise OSError("unsupported ledger journal mode")
+    conn.execute("PRAGMA synchronous=EXTRA")
+    if conn.execute("PRAGMA synchronous").fetchone() != (3,):
+        raise OSError("durable ledger sync unavailable")
+
+
 def initialize_ledger(path: Path) -> None:
     """Explicit one-time initialization only; never overwrite or recreate on a run."""
     if not path.is_absolute() or not path.parent.is_dir():
@@ -229,9 +267,14 @@ def initialize_ledger(path: Path) -> None:
     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
     os.close(fd)
     with closing(sqlite3.connect(path, timeout=5)) as conn, conn:
-        conn.execute("PRAGMA synchronous=FULL")
+        _configure_ledger_durability(conn)
         conn.execute("CREATE TABLE digest_intents (day TEXT PRIMARY KEY, payload_hash TEXT NOT NULL, state TEXT NOT NULL, result TEXT)")
         conn.execute("PRAGMA user_version=1")
+    directory_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
 
 
 def _connect_ledger(path: Path) -> sqlite3.Connection:
@@ -242,7 +285,7 @@ def _connect_ledger(path: Path) -> sqlite3.Connection:
     try:
         if conn.execute("PRAGMA user_version").fetchone() != (1,):
             raise OSError("ledger not initialized")
-        conn.execute("PRAGMA synchronous=FULL")
+        _configure_ledger_durability(conn)
         return conn
     except Exception:
         conn.close()
@@ -277,13 +320,13 @@ def _complete(path: Path, day: str, result: dict) -> None:
             raise RuntimeError("intent not reserved")
 
 
-def run_digest() -> dict:
+def run_digest(*, disable_stripe: bool = False) -> dict:
     setting = os.getenv("DIGEST_LEDGER_PATH", "")
     if not setting or os.getenv("DIGEST_SINGLE_WRITER_CONFIRMED", "") != "1":
         return {"status": "not_configured", "reason": "durable_single_writer_not_verified"}
     yesterday, today = _utc_day_range()
     day = yesterday.date().isoformat()
-    message = build_message(day, collect_revenue(yesterday,today), collect_approvals(),
+    message = build_message(day, collect_revenue(yesterday,today,disable_stripe=disable_stripe), collect_approvals(),
                             collect_agent_runs(yesterday), collect_catch_correct(yesterday), collect_proof_of_work())
     digest_hash = hashlib.sha256((day+"\n"+TELEGRAM_CHAT_ID+"\n"+ALERT_EMAIL+"\n"+message).encode()).hexdigest()
     path = Path(setting)

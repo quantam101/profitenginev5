@@ -86,12 +86,14 @@ jobs:
             echo "::error::Digest runtime is not configured"
             exit 1
           fi
+          disable_stripe=$(python3 -c 'import os; print(int(os.getenv("REVENUE_TRACK_STRIPE","1").strip().lower() in {"0","false","no","off"}))')
           response=$(mktemp)
           trap 'rm -f "$response"' EXIT
           if ! code=$(curl -sS -o "$response" -w "%{http_code}" --max-time 60 \
             -X POST "${RUNTIME_BASE%/}/digest/run" \
             -H "Authorization: Bearer ${PROFITENGINE_WEBHOOK_TOKEN}" \
-            -H "Content-Type: application/json"); then
+            -H "Content-Type: application/json" \
+            -H "X-Digest-Disable-Stripe: ${disable_stripe}"); then
             echo "::error::Digest delivery unconfirmed (transport failure)"
             exit 1
           fi

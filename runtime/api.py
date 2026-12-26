@@ -642,7 +642,7 @@ def run_digest(request: Request) -> Dict[str, Any]:
     SSH — port 22 to the OCI host is firewalled but HTTPS is reachable."""
     _check_webhook_token(request)
     from .agent_impls import daily_digest
-    result = daily_digest.run_digest()
+    result = daily_digest.run_digest(disable_stripe=request.headers.get("x-digest-disable-stripe", "") == "1")
     if not daily_digest.confirmed_receipt(result):
         status = result.get("status", "unconfirmed") if isinstance(result, dict) else "unconfirmed"
         raise HTTPException(status_code=503, detail={"status": status if status != "confirmed" else "unconfirmed"})
