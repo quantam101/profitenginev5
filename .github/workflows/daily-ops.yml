@@ -9,14 +9,7 @@ on:
     # publisher, exactly where distribution-readiness.yml used to run.
     - cron: '55 6 * * *'
   workflow_dispatch:
-  push:
-    branches:
-      - main
-    paths:
-      - '.github/workflows/daily-ops.yml'
-      - 'scripts/distribution_preflight.py'
-      - '.github/workflows/daily-content.yml'
-      - 'runtime/eaos/social_engine.py'
+  # Code changes are checked by CI. Never trigger sending jobs just by merging code.
 
 # Least privilege: read-only by default; jobs that write escalate per-job.
 env:
@@ -83,7 +76,6 @@ jobs:
     name: Trigger morning digest via runtime
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    continue-on-error: true   # runtime outages must not block the rest
     env:
       PROFITENGINE_WEBHOOK_TOKEN: ${{ secrets.PROFITENGINE_WEBHOOK_TOKEN }}
       RUNTIME_BASE: ${{ secrets.RUNTIME_API_URL }}
@@ -91,20 +83,35 @@ jobs:
       - name: Trigger digest via runtime API
         run: |
           if [ -z "$RUNTIME_BASE" ]; then
-            echo "::warning::RUNTIME_API_URL secret is not set — skipping digest"
-            exit 0
+            echo "::error::Digest runtime is not configured"
+            exit 1
           fi
-          code=$(curl -s -o /tmp/digest_response.json -w "%{http_code}" --max-time 60 \
-            -X POST "${RUNTIME_BASE}/digest/run" \
+          response=$(mktemp)
+          trap 'rm -f "$response"' EXIT
+          if ! code=$(curl -sS -o "$response" -w "%{http_code}" --max-time 60 \
+            -X POST "${RUNTIME_BASE%/}/digest/run" \
             -H "Authorization: Bearer ${PROFITENGINE_WEBHOOK_TOKEN}" \
-            -H "Content-Type: application/json")
-          echo "HTTP $code"
-          cat /tmp/digest_response.json || true
-          if [[ "$code" =~ ^2 ]]; then
-            echo "::notice::Digest triggered successfully (HTTP $code)"
-          else
-            echo "::warning::Digest trigger failed (HTTP $code) — runtime unreachable or misconfigured"
+            -H "Content-Type: application/json"); then
+            echo "::error::Digest delivery unconfirmed (transport failure)"
+            exit 1
           fi
+          if [[ "$code" != "200" ]]; then
+            echo "::error::Digest delivery not confirmed (HTTP $code)"
+            exit 1
+          fi
+          python3 - "$response" <<'PYEOF'
+          import json, sys
+          try:
+              with open(sys.argv[1]) as f:
+                  data = json.load(f)
+              result = data.get("delivery", {})
+              valid = data.get("ok") is True and data.get("service") == "profitengine-runtime" and data.get("ran") == "daily_digest" and result.get("status") == "confirmed" and result.get("channel") in ("telegram", "email") and isinstance(result.get("receipt"), str) and bool(result["receipt"].strip())
+          except (OSError, ValueError, AttributeError, TypeError):
+              valid = False
+          if not valid:
+              raise SystemExit("Digest receipt missing or invalid; do not retry blindly")
+          print("Digest provider acceptance verified")
+          PYEOF
 
   healthcheck:
     name: Service Health + Revenue Snapshot
@@ -293,6 +300,16 @@ jobs:
             }
         env:
           REPORT: ${{ steps.report.outputs.report }}
+
+      - name: Fail visibly when required endpoints are unhealthy
+        if: always()
+        env:
+          ALL_HEALTHY: ${{ steps.report.outputs.all_healthy }}
+        run: |
+          if [ "$ALL_HEALTHY" != "true" ]; then
+            echo "::error::Required endpoint health not confirmed"
+            exit 1
+          fi
 
   revenue:
     name: Revenue aggregation + tracker + email

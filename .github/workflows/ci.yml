@@ -46,6 +46,8 @@ jobs:
 
       - name: SEO content quality regression tests
         run: python -m pytest tests/test_seo_content_quality.py tests/test_syndicate_blog.py -q
+      - name: Daily digest reporting and durable-claim contract
+        run: python -m unittest discover -s tests -p test_daily_digest_contract.py -v
       - name: Agent eval unit tests
         run: npm run test:agent-evals
       - name: Content eval regression gate

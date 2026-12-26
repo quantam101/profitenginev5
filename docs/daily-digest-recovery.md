@@ -1,0 +1,44 @@
+# Daily digest: reporting contract and safe recovery
+
+The daily digest now distinguishes a complete observed Stripe gross charge
+total from unavailable or incomplete data. It reports approval decision-feed
+records, not authoritative pending approvals. Missing agent, correction and
+proof-of-work observations stay unavailable. A Telegram message is confirmed
+only when a successful response includes the correct configured numeric chat
+ID and message ID. SMTP confirmation is server acceptance, not inbox receipt.
+No fallback follows an ambiguous provider response.
+
+The runtime sends nothing unless the operator verifies a single active sender,
+explicitly initializes a private durable ledger, and sets the existing host's
+configuration. A missing ledger is a blocking error, not an invitation to
+recreate it. The daily claim stores a digest hash, never the message or the bot
+token. The existing optional email route must be explicitly enabled after
+verifying its authorized recipient. No new credentials or destinations required.
+
+## Deployment gate (not an automatic migration)
+- Verify the existing host, monthly charges and persistent mount. Do not use
+  ephemeral Render free storage for this ledger; no new purchase.
+- Disable/fence older senders and inspect the prior delivery record before
+  activation. Confirm the UTC day boundary and reconcile today's prior intent.
+- Choose a private absolute ledger path on the verified mount. For a *new*
+  installation only, run `python -m runtime.agent_impls.daily_digest --initialize-ledger`
+  with `DIGEST_LEDGER_PATH` set. Never run this after loss/restart; restore and
+  verify the existing latest ledger instead.
+- Set `DIGEST_SINGLE_WRITER_CONFIRMED=1` only after confirming exclusive
+  ownership and durable storage. Set `DIGEST_EMAIL_FALLBACK_ENABLED=1`
+  only if the existing configured fallback destination is authorized.
+- Test the auth route and mock provider in isolation. Never test by posting a
+  live digest unless separately authorized. CI checks receipt shape, no blind
+  fallback, missing ledger, changed digest and concurrent submissions.
+- An ambiguous prior claim requires operator reconciliation. Do not delete rows
+  or retry a prior send merely because a network response was missing.
+- This SQLite design is a **single-host** guard, not distributed fencing. A
+  real backup activation needs a verified latest copy, old host fenced, and
+  a coordinated handoff. Do not claim synchronous zero-RPO HA from this change.
+- Main scheduled workflow no longer runs merely because code is pushed. CI tests the contract. It fails for required missing/invalid receipt and
+  unhealthy endpoints without blocking independent revenue jobs. Do not rerun
+  Daily Ops merely to test: other jobs can communicate externally.
+
+Rollback: leave sender fenced, preserve the ledger and receipts, restore the
+previous code only under review. Never enable the old unguarded send path to
+test recovery.
