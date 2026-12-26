@@ -45,6 +45,32 @@ _STOPWORDS = set("""the a an and or of to in for on at is are was be your you ou
 that how why what when with from by as about vs into over under explained minutes""".split())
 
 
+def _clean(value: Optional[str]) -> str:
+    """Strip whitespace and a BOM, matching autonomous-video-production.yml.
+
+    The YOUTUBE_* secrets carry a BOM (the video workflow strips it before
+    its token refresh); a BOM-prefixed client_id/secret/refresh_token makes
+    Google's token endpoint reject the refresh.
+    """
+    return (value or "").strip().strip("\ufeff").strip()
+
+
+def _error_detail(exc: urllib.error.HTTPError) -> str:
+    """Google's error code/description, without any credential material."""
+    try:
+        payload = json.loads(exc.read().decode("utf-8", "replace"))
+    except Exception:
+        return f"HTTP {exc.code}"
+    err = payload.get("error") or {}
+    if isinstance(err, str):  # OAuth token endpoint shape
+        desc = payload.get("error_description") or ""
+        return f"HTTP {exc.code} {err} {desc}".strip()
+    reasons = ",".join(
+        str(e.get("reason") or "") for e in err.get("errors") or [])
+    return (f"HTTP {exc.code} {err.get('status') or ''} {reasons} "
+            f"{err.get('message') or ''}").strip()
+
+
 def _post(url: str, data: Dict[str, str], timeout: int = 20) -> Dict[str, Any]:
     req = urllib.request.Request(  # noqa: S310 — fixed Google URL
         url, data=urllib.parse.urlencode(data).encode(),
@@ -224,20 +250,40 @@ def default_priors_path() -> Path:
 
 def fetch_priors(client_id: str, client_secret: str, refresh_token: str,
                  days: int = 90) -> Optional[Dict[str, Any]]:
-    token = _access_token(client_id, client_secret, refresh_token)
+    try:
+        token = _access_token(client_id, client_secret, refresh_token)
+    except urllib.error.HTTPError as exc:
+        print(f"youtube token refresh failed: {_error_detail(exc)}",
+              file=sys.stderr)
+        return None
     if not token:
+        print("youtube token refresh returned no access token", file=sys.stderr)
         return None
     headers = {"Authorization": f"Bearer {token}"}
     metric = "averageViewPercentage"
     try:
         rows = _fetch_video_metrics(headers, days=days)
-    except urllib.error.HTTPError:
+    except urllib.error.HTTPError as exc:
         # Token lacks yt-analytics.readonly — score by engagement instead.
-        rows = _fetch_engagement_metrics(headers, days=days)
+        print(f"youtube analytics unavailable ({_error_detail(exc)}); "
+              "falling back to engagement metrics", file=sys.stderr)
+        try:
+            rows = _fetch_engagement_metrics(headers, days=days)
+        except urllib.error.HTTPError as exc2:
+            print(f"youtube engagement fallback failed: "
+                  f"{_error_detail(exc2)}", file=sys.stderr)
+            return None
         metric = "engagement_per_1k_views"
-    titles = _fetch_titles(headers, [r["video"] for r in rows])
+    try:
+        titles = _fetch_titles(headers, [r["video"] for r in rows])
+    except urllib.error.HTTPError as exc:
+        print(f"youtube titles fetch failed: {_error_detail(exc)}",
+              file=sys.stderr)
+        return None
     priors = build_priors(rows, titles)
     if not priors.get("videos"):
+        print(f"youtube returned {len(rows)} rows but none qualified "
+              "(title present, >=5 views, positive score)", file=sys.stderr)
         return None
     import datetime as _dt
     priors["fetched"] = _dt.date.today().isoformat()
@@ -249,10 +295,18 @@ def fetch_priors(client_id: str, client_secret: str, refresh_token: str,
 def main(argv: List[str]) -> int:
     import os
     out = Path(argv[1]) if len(argv) > 1 else default_priors_path()
-    priors = fetch_priors(
-        os.getenv("YOUTUBE_CLIENT_ID", "").strip(),
-        os.getenv("YOUTUBE_CLIENT_SECRET", "").strip(),
-        os.getenv("YOUTUBE_REFRESH_TOKEN", "").strip())
+    creds = {
+        name: _clean(os.getenv(name, ""))
+        for name in ("YOUTUBE_CLIENT_ID", "YOUTUBE_CLIENT_SECRET",
+                     "YOUTUBE_REFRESH_TOKEN")
+    }
+    missing = [name for name, value in creds.items() if not value]
+    if missing:
+        print(f"missing env: {', '.join(missing)}", file=sys.stderr)
+        return 1
+    priors = fetch_priors(creds["YOUTUBE_CLIENT_ID"],
+                          creds["YOUTUBE_CLIENT_SECRET"],
+                          creds["YOUTUBE_REFRESH_TOKEN"])
     if not priors:
         print("no priors (missing creds, no metrics, or API error)", file=sys.stderr)
         return 1
