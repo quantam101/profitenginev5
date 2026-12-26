@@ -1,0 +1,34 @@
+name: Read-only production digest readiness
+on:
+  pull_request:
+    paths:
+      - 'tests/verify_production_digest_readiness.py'
+      - '.github/workflows/digest-production-readiness.yml'
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'verify/digest-production-readiness-20261226'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install exact ledger driver
+        run: pip install pymongo==4.18.3
+      - name: Check existing production configuration read-only
+        env:
+          PYTHONPATH: .
+          DIGEST_MONGO_LEDGER_URI: ${{ secrets.DIGEST_MONGO_LEDGER_URI }}
+          DIGEST_MONGO_LEDGER_DB: ${{ vars.DIGEST_MONGO_LEDGER_DB }}
+          DIGEST_MONGO_LEDGER_ID: ${{ vars.DIGEST_MONGO_LEDGER_ID }}
+          DIGEST_SHARED_LEDGER_VERIFIED: ${{ vars.DIGEST_SHARED_LEDGER_VERIFIED }}
+          DIGEST_FAILOVER_ENABLED: ${{ vars.DIGEST_FAILOVER_ENABLED }}
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          PROFITENGINE_WEBHOOK_TOKEN: ${{ secrets.PROFITENGINE_WEBHOOK_TOKEN }}
+          RUNTIME_API_URL: ${{ secrets.RUNTIME_API_URL }}
+        run: python tests/verify_production_digest_readiness.py
