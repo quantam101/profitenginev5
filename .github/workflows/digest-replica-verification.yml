@@ -1,0 +1,77 @@
+name: Digest replicated ledger verification
+on:
+  pull_request:
+    paths:
+      - 'runtime/agent_impls/daily_digest.py'
+      - 'runtime/agent_impls/digest_mongo_ledger.py'
+      - 'tests/test_digest_mongo_store.py'
+      - 'tests/test_digest_mongo_guard.py'
+      - 'tests/verify_digest_replica_failover.py'
+      - 'tests/verify_digest_atlas_connection.py'
+      - 'requirements.txt'
+      - '.github/workflows/digest-replica-verification.yml'
+permissions:
+  contents: read
+jobs:
+  isolated-replica-set:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      DIGEST_TEST_MONGO_URI: 'mongodb://127.0.0.1:27081,127.0.0.1:27082,127.0.0.1:27083/?replicaSet=ah_digest_test'
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install exact runtime dependencies
+        run: pip install -r requirements.txt
+      - name: Verify fail-closed contract without network
+        run: python -m unittest discover -s tests -p test_digest_mongo_guard.py -v
+      - name: Start an isolated three-node local replica set
+        run: |
+          set -eu
+          for port in 27081 27082 27083; do
+            docker run -d --name "ah-digest-$port" --network host mongo:7.0.28 mongod --port "$port" --bind_ip 127.0.0.1 --replSet ah_digest_test --wiredTigerCacheSizeGB 0.25
+          done
+          for port in 27081 27082 27083; do
+            for i in $(seq 1 45); do
+              if docker exec "ah-digest-$port" mongosh --quiet --port "$port" --eval 'db.adminCommand({ping:1}).ok' | grep -q 1; then break; fi
+              sleep 1
+            done
+            docker exec "ah-digest-$port" mongosh --quiet --port "$port" --eval 'db.adminCommand({ping:1}).ok' | grep -q 1
+          done
+          docker exec ah-digest-27081 mongosh --quiet --port 27081 --eval 'rs.initiate({_id:"ah_digest_test",members:[{_id:0,host:"127.0.0.1:27081"},{_id:1,host:"127.0.0.1:27082"},{_id:2,host:"127.0.0.1:27083"}]})'
+          python - <<'PY'
+          import os
+          from pymongo import MongoClient
+          with MongoClient(os.environ["DIGEST_TEST_MONGO_URI"],serverSelectionTimeoutMS=60000) as c:
+              assert c.admin.command("ping")["ok"] == 1
+              assert c.admin.command("hello")["setName"] == "ah_digest_test"
+              assert c.primary
+          PY
+      - name: Test concurrent workers, restarts, identity fencing and mocked delivery
+        run: python -m unittest discover -s tests -p test_digest_mongo_store.py -v
+      - name: Verify primary failure and majority-committed recovery
+        run: PYTHONPATH=. python tests/verify_digest_replica_failover.py
+      - name: Clean up only isolated fixture containers
+        if: always()
+        run: docker rm -f ah-digest-27081 ah-digest-27082 ah-digest-27083 || true
+  existing-atlas-proof:
+    # This internal PR is the only source allowed to use the repository's scoped
+    # temporary proof database secret. No forks or other branches; no business-data reads.
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'fix/verified-digest-reporting-20261226'
+    needs: isolated-replica-set
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install exact Mongo driver
+        run: pip install pymongo==4.18.3
+      - name: Verify actual existing Atlas storage using synthetic records only
+        env:
+          ATLAS_PROOF_URI: ${{ secrets.DIGEST_ATLAS_PROOF_URI }}
+          PYTHONPATH: .
+        run: python tests/verify_digest_atlas_connection.py
