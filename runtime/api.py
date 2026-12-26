@@ -642,11 +642,11 @@ def run_digest(request: Request) -> Dict[str, Any]:
     SSH — port 22 to the OCI host is firewalled but HTTPS is reachable."""
     _check_webhook_token(request)
     from .agent_impls import daily_digest
-    try:
-        daily_digest.main()
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"digest failed: {exc}") from exc
-    return {"ok": True, "service": "profitengine-runtime", "ran": "daily_digest"}
+    result = daily_digest.run_digest()
+    if not daily_digest.confirmed_receipt(result):
+        status = result.get("status", "unconfirmed") if isinstance(result, dict) else "unconfirmed"
+        raise HTTPException(status_code=503, detail={"status": status if status != "confirmed" else "unconfirmed"})
+    return {"ok": True, "service": "profitengine-runtime", "ran": "daily_digest", "delivery": result}
 
 
 class GuardRequest(BaseModel):
