@@ -320,39 +320,81 @@ def _complete(path: Path, day: str, result: dict) -> None:
             raise RuntimeError("intent not reserved")
 
 
+def _mongo_ledger():
+    from .digest_mongo_ledger import MongoDigestLedger
+    return MongoDigestLedger(os.environ["DIGEST_MONGO_LEDGER_URI"],
+                             os.environ["DIGEST_MONGO_LEDGER_DB"],
+                             os.environ["DIGEST_MONGO_LEDGER_ID"])
+
+
 def run_digest(*, disable_stripe: bool = False) -> dict:
     setting = os.getenv("DIGEST_LEDGER_PATH", "")
-    if not setting or os.getenv("DIGEST_SINGLE_WRITER_CONFIRMED", "") != "1":
-        return {"status": "not_configured", "reason": "durable_single_writer_not_verified"}
+    backend = os.getenv("DIGEST_LEDGER_BACKEND", "sqlite")
+    mongo_config = any(os.getenv(k) for k in (
+        "DIGEST_MONGO_LEDGER_URI", "DIGEST_MONGO_LEDGER_DB", "DIGEST_MONGO_LEDGER_ID"))
+    if backend == "sqlite":
+        if mongo_config or not setting or os.getenv("DIGEST_SINGLE_WRITER_CONFIRMED", "") != "1":
+            return {"status": "not_configured", "reason": "durable_single_writer_not_verified"}
+    elif backend == "mongo":
+        if setting or not all(os.getenv(k) for k in (
+            "DIGEST_MONGO_LEDGER_URI", "DIGEST_MONGO_LEDGER_DB", "DIGEST_MONGO_LEDGER_ID")) or os.getenv("DIGEST_SHARED_LEDGER_VERIFIED") != "1":
+            return {"status": "not_configured", "reason": "canonical_shared_ledger_not_verified"}
+    else:
+        return {"status": "not_configured", "reason": "unsupported_ledger_backend"}
     yesterday, today = _utc_day_range()
     day = yesterday.date().isoformat()
     message = build_message(day, collect_revenue(yesterday,today,disable_stripe=disable_stripe), collect_approvals(),
                             collect_agent_runs(yesterday), collect_catch_correct(yesterday), collect_proof_of_work())
     digest_hash = hashlib.sha256((day+"\n"+TELEGRAM_CHAT_ID+"\n"+ALERT_EMAIL+"\n"+message).encode()).hexdigest()
     path = Path(setting)
+    ledger = None
+    token = None
     try:
-        claimed, prior = _claim(path, day, digest_hash)
-    except Exception:
-        return {"status": "unavailable", "reason": "ledger_unavailable"}
-    if not claimed:
-        return prior
-    try:
-        result = send_telegram(message)
-        if result["status"] in ("not_configured", "rejected") and os.getenv("DIGEST_EMAIL_FALLBACK_ENABLED") == "1":
-            result = send_email(f"ProfitEngine Digest — {day}", message)
-        if result.get("status") == "confirmed" and not confirmed_receipt(result):
-            result = {"status": "unconfirmed", "reason": "missing_or_invalid_receipt"}
-        _complete(path, day, result)
-        return result
-    except Exception:
-        # Reservation remains durable even if send/receipt persistence is ambiguous.
-        return {"status": "unconfirmed", "reason": "delivery_or_receipt_ambiguous"}
+        try:
+            if backend == "mongo":
+                ledger = _mongo_ledger()
+                token, prior = ledger.claim(day, digest_hash)
+                claimed = token is not None
+            else:
+                claimed, prior = _claim(path, day, digest_hash)
+        except Exception:
+            return {"status": "unavailable", "reason": "ledger_unavailable"}
+        if not claimed:
+            return prior
+        try:
+            result = send_telegram(message)
+            if result["status"] in ("not_configured", "rejected") and os.getenv("DIGEST_EMAIL_FALLBACK_ENABLED") == "1":
+                result = send_email(f"ProfitEngine Digest — {day}", message)
+            if result.get("status") == "confirmed" and not confirmed_receipt(result):
+                result = {"status": "unconfirmed", "reason": "missing_or_invalid_receipt"}
+            if ledger is not None:
+                ledger.complete(day, token, result)
+            else:
+                _complete(path, day, result)
+            return result
+        except Exception:
+            # Reservation remains durable even if send/receipt persistence is ambiguous.
+            return {"status": "unconfirmed", "reason": "delivery_or_receipt_ambiguous"}
+    finally:
+        if ledger is not None:
+            ledger.close()
 
 
 def main() -> int:
     if "--get-chat-id" in sys.argv:
         print_chat_id()
         return 0
+    if "--initialize-mongo-ledger" in sys.argv:
+        try:
+            if os.getenv("DIGEST_LEDGER_BACKEND") != "mongo" or os.getenv("DIGEST_LEDGER_PATH"):
+                raise ValueError("ambiguous ledger backend")
+            with _mongo_ledger() as ledger:
+                ledger.initialize(os.environ["DIGEST_MONGO_FIRST_DAY"])
+            print("Shared digest ledger initialized; no delivery performed.")
+            return 0
+        except Exception:
+            print("Shared ledger initialization refused; verify existing state and cutover.")
+            return 1
     if "--initialize-ledger" in sys.argv:
         try:
             initialize_ledger(Path(os.environ["DIGEST_LEDGER_PATH"]))
