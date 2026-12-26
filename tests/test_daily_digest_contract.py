@@ -197,17 +197,30 @@ class Workflow(unittest.TestCase):
     def test_no_success_on_503_or_non_json(self):
         import textwrap
         workflow=pathlib.Path('.github/workflows/daily-ops.yml').read_text()
-        block=textwrap.dedent(workflow.split('      - name: Trigger digest via runtime API\n        run: |\n',1)[1].split('\n\n  healthcheck:',1)[0])
-        cases=[('503','{}',1),('200','not-json',1),('200',json.dumps({'ok':True}),1),
+        block=textwrap.dedent(workflow.split('        name: Trigger digest via runtime API\n        run: |\n',1)[1].split('\n\n  healthcheck:',1)[0])
+        cases=[('503','{}',1),('401','{}',1),('200','not-json',1),('200',json.dumps({'ok':True}),1),
                ('200',json.dumps({'ok':True,'service':'profitengine-runtime','ran':'daily_digest','delivery':{'status':'confirmed','channel':'telegram','receipt':'1'}}),0)]
         for code,body,expected in cases:
             with self.subTest(code=code,body=body),tempfile.TemporaryDirectory() as td:
                 p=pathlib.Path(td)/'curl'
                 p.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$MOCK_ARGS"\nwhile [ "$#" -gt 0 ]; do if [ "$1" = "-o" ]; then shift; printf "%s" "$MOCK_BODY" > "$1"; fi; shift; done\nprintf "%s" "$MOCK_CODE"\n')
                 p.chmod(0o700)
-                env={**os.environ,'PATH':td+':'+os.environ['PATH'],'RUNTIME_BASE':'https://example.invalid','PROFITENGINE_WEBHOOK_TOKEN':'synthetic','MOCK_CODE':code,'MOCK_BODY':body,'MOCK_ARGS':str(pathlib.Path(td)/'args'),'REVENUE_TRACK_STRIPE':' OFF '}
+                env={**os.environ,'PATH':td+':'+os.environ['PATH'],'RUNTIME_BASE':'https://example.invalid','PROFITENGINE_WEBHOOK_TOKEN':'synthetic','MOCK_CODE':code,'MOCK_BODY':body,'MOCK_ARGS':str(pathlib.Path(td)/'args'),'REVENUE_TRACK_STRIPE':' OFF ','GITHUB_OUTPUT':str(pathlib.Path(td)/'output')}
                 result=subprocess.run(['bash','-c',block],env=env,capture_output=True,text=True)
                 self.assertEqual(result.returncode,expected,result.stdout+result.stderr)
                 self.assertIn("X-Digest-Disable-Stripe: 1",(pathlib.Path(td)/"args").read_text().splitlines())
+                output = pathlib.Path(td)/"output"
+                self.assertEqual(output.exists(), code == "503")
+                if output.exists(): self.assertEqual(output.read_text().strip(), "failover_candidate=true")
+    def test_backup_job_is_explicitly_gated(self):
+        import yaml
+        workflow = yaml.safe_load(pathlib.Path('.github/workflows/daily-ops.yml').read_text())
+        backup = workflow["jobs"]["digest-backup"]
+        self.assertEqual(backup["needs"],"digest")
+        for gate in ("needs.digest.result == 'failure'","needs.digest.outputs.failover_candidate == 'true'",
+                     "vars.DIGEST_FAILOVER_ENABLED == '1'","vars.DIGEST_SHARED_LEDGER_VERIFIED == '1'"):
+            self.assertIn(gate,backup["if"])
+        self.assertEqual(backup["env"]["DIGEST_LEDGER_BACKEND"],"mongo")
+        self.assertEqual(backup["env"]["DIGEST_EMAIL_FALLBACK_ENABLED"],"0")
 
 if __name__=='__main__':unittest.main()

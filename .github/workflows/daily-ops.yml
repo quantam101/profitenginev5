@@ -76,11 +76,14 @@ jobs:
     name: Trigger morning digest via runtime
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      failover_candidate: ${{ steps.primary.outputs.failover_candidate }}
     env:
       PROFITENGINE_WEBHOOK_TOKEN: ${{ secrets.PROFITENGINE_WEBHOOK_TOKEN }}
       RUNTIME_BASE: ${{ secrets.RUNTIME_API_URL }}
     steps:
-      - name: Trigger digest via runtime API
+      - id: primary
+        name: Trigger digest via runtime API
         run: |
           if [ -z "$RUNTIME_BASE" ]; then
             echo "::error::Digest runtime is not configured"
@@ -94,10 +97,12 @@ jobs:
             -H "Authorization: Bearer ${PROFITENGINE_WEBHOOK_TOKEN}" \
             -H "Content-Type: application/json" \
             -H "X-Digest-Disable-Stripe: ${disable_stripe}"); then
+            if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "failover_candidate=true" >> "$GITHUB_OUTPUT"; fi
             echo "::error::Digest delivery unconfirmed (transport failure)"
             exit 1
           fi
           if [[ "$code" != "200" ]]; then
+            if [[ "$code" =~ ^5[0-9][0-9]$ ]] && [ -n "${GITHUB_OUTPUT:-}" ]; then echo "failover_candidate=true" >> "$GITHUB_OUTPUT"; fi
             echo "::error::Digest delivery not confirmed (HTTP $code)"
             exit 1
           fi
@@ -466,3 +471,31 @@ jobs:
           file_pattern: "DAILY_REVENUE_REPORT.md daily_revenue_*.json data/strategy/signals.json"
           skip_fetch: false
           skip_checkout: false
+
+  digest-backup:
+    # No failover for auth/invalid receipt or unconfigured endpoints. A confirmed
+    # shared ledger is required; old unguarded senders must be fenced before activation.
+    needs: digest
+    if: ${{ always() && needs.digest.result == 'failure' && needs.digest.outputs.failover_candidate == 'true' && vars.DIGEST_FAILOVER_ENABLED == '1' && vars.DIGEST_SHARED_LEDGER_VERIFIED == '1' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      DIGEST_LEDGER_BACKEND: mongo
+      DIGEST_MONGO_LEDGER_URI: ${{ secrets.DIGEST_MONGO_LEDGER_URI }}
+      DIGEST_MONGO_LEDGER_DB: ${{ vars.DIGEST_MONGO_LEDGER_DB }}
+      DIGEST_MONGO_LEDGER_ID: ${{ vars.DIGEST_MONGO_LEDGER_ID }}
+      DIGEST_SHARED_LEDGER_VERIFIED: ${{ vars.DIGEST_SHARED_LEDGER_VERIFIED }}
+      DIGEST_EMAIL_FALLBACK_ENABLED: '0'
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      STRIPE_SECRET_KEY: ${{ secrets.STRIPE_SECRET_KEY }}
+      BACKEND_URL: https://api.alreadyherellc.com
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install exact ledger driver
+        run: pip install pymongo==4.18.3
+      - name: Backup sender uses same canonical ledger (no blind resend)
+        run: python -m runtime.agent_impls.daily_digest

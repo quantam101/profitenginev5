@@ -68,3 +68,13 @@ against an entire region or database loss. A prior ambiguous reservation stays h
 Free Atlas has no managed backups: a private external backup and verified
 restore/fencing procedure are still required. Never promote a stale copy to send.
 The PR CI uses three **local synthetic** replica nodes, not production.
+
+The existing Daily Ops scheduled job can run a GitHub Actions backup sender after
+a primary transport failure or HTTP 5xx. It is disabled unless both
+`DIGEST_SHARED_LEDGER_VERIFIED` and `DIGEST_FAILOVER_ENABLED` repository variables
+are 1, and it uses the same dedicated URI secret/database/identity as the verified
+primary. Auth errors and malformed success receipts do not trigger failover.
+The successful backup receipt does not conceal an unhealthy primary. Primary
+and backup share a single reservation; any ambiguous delivery stays held.
+Do not enable without comparing exact destinations, old sender fencing, proof of
+the canonical ledger identity, and a verified actual isolated Atlas proof.
