@@ -42,10 +42,10 @@ jobs:
       - name: Dependency security audit
         run: npm audit --omit=dev --audit-level=high
       - name: Ruff lint
-        run: ruff check backend code_merger scripts/seo_content_quality.py scripts/syndicate_blog.py tests/test_seo_content_quality.py tests/test_syndicate_blog.py
+        run: ruff check backend code_merger scripts/seo_content_quality.py scripts/article_topics.py scripts/syndicate_blog.py tests/test_seo_content_quality.py tests/test_article_topics.py tests/test_syndicate_blog.py
 
       - name: SEO content quality regression tests
-        run: python -m pytest tests/test_seo_content_quality.py tests/test_syndicate_blog.py -q
+        run: python -m pytest tests/test_seo_content_quality.py tests/test_article_topics.py tests/test_syndicate_blog.py -q
       - name: Agent eval unit tests
         run: npm run test:agent-evals
       - name: Content eval regression gate
@@ -199,6 +199,8 @@ jobs:
         run: |
           nohup uvicorn backend.server:app --host 0.0.0.0 --port 8001 > backend.log 2>&1 &
           for i in {1..30}; do curl -fs http://127.0.0.1:8001/api/health && break; sleep 1; done
+      # Grafana's official setup action. The apt route (keyserver + dl.k6.io)
+      # fails on current runners with exit 100 and blocked every PR's Stage 4.
       - name: Install k6
         uses: grafana/setup-k6-action@c47136d33d365efbeb9ae7266908b5dcf98cdece # v1.3.0
         with:
