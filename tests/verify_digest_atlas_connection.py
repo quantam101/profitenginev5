@@ -27,10 +27,13 @@ def main():
     day, digest_hash = "2000-01-01", "b" * 64
     receipt = {"status":"confirmed","channel":"telegram","receipt":"synthetic-atlas-proof"}
     initialized = False
+    phase = 'connect/hello'
     try:
         with MongoDigestLedger(uri,db,identity) as store:
+            phase = 'initialize synthetic ledger'
             store.initialize(day)
             initialized = True
+        phase = 'concurrent synthetic claims'
         def attempt(_):
             with MongoDigestLedger(uri,db,identity) as store:
                 return store.claim(day,digest_hash)[0]
@@ -38,16 +41,18 @@ def main():
             tokens = [token for token in pool.map(attempt,range(20)) if token]
         if len(tokens) != 1:
             raise RuntimeError("not exactly one durable claim")
+        phase = 'reservation restart and receipt write'
         with MongoDigestLedger(uri,db,identity) as restarted:
             if restarted.claim(day,digest_hash)[0] is not None:
                 raise RuntimeError("reservation lost across restart")
             restarted.complete(day,tokens[0],receipt)
+        phase = 'receipt readback'
         with MongoDigestLedger(uri,db,identity) as reader:
             if reader.claim(day,digest_hash) != (None,{**receipt,"replayed":True}):
                 raise RuntimeError("receipt not preserved")
         print("PASS: exact existing Atlas cluster, TLS, majority journal acknowledgement, 20 contenders, one reservation, receipt retained on reconnect. No provider called.")
     except Exception as exc:
-        print("BLOCKED: Atlas proof did not pass (" + type(exc).__name__ + ").")
+        print("BLOCKED: Atlas proof did not pass at " + phase + " (" + type(exc).__name__ + "; numeric code=" + str(getattr(exc, "code", None)) + ").")
         return 1
     finally:
         if initialized:
